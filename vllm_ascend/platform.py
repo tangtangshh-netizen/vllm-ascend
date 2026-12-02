@@ -772,6 +772,7 @@ class NPUPlatform(Platform):
             return
 
         _validate_deepgemm_mega_moe(vllm_config)
+        _validate_sampler_topk_backend(vllm_config)
 
         if vllm_config.model_config is None:
             logger.warning("Model config is missing. Skipping Ascend-specific config updates.")
@@ -2439,6 +2440,21 @@ def _validate_deepgemm_mega_moe(vllm_config: VllmConfig) -> None:
     ep_world_size = parallel_config.world_size_across_dp // parallel_config.pipeline_parallel_size
     if ep_world_size < 2:
         raise ValueError("moe_backend='deep_gemm_mega_moe' requires at least two expert-parallel ranks.")
+
+
+def _validate_sampler_topk_backend(vllm_config: VllmConfig) -> None:
+    additional_config = vllm_config.additional_config or {}
+    if additional_config.get("sampler_topk_backend", "auto") != "deep_select":
+        return
+
+    if not get_current_hardware_profile().supports(HardwareCapability.DEEP_SELECT):
+        raise ValueError("additional_config.sampler_topk_backend='deep_select' is only supported on Ascend 950 (A5).")
+    if util.find_spec("vllm_ascend.third_party.deep_select") is None:
+        raise ValueError(
+            "additional_config.sampler_topk_backend='deep_select' requested, but the bundled "
+            "DeepSelect package is not built. Rebuild vllm-ascend on Ascend 950 with "
+            "COMPILE_CUSTOM_KERNELS=1."
+        )
 
 
 def _validate_deepseek_v41_adaptive_config(vllm_config: VllmConfig) -> None:

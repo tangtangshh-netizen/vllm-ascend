@@ -76,6 +76,8 @@ class HardwareCapability(Enum):
     CANN_MEGAMOE_MXFP = auto()
     # Allow the bundled Ascend DeepGEMM MegaMoE kernel for MXFP4 routed experts.
     DEEPGEMM_MEGA_MOE = auto()
+    # Allow the bundled DeepSelect top-k kernels for sampler logprobs.
+    DEEP_SELECT = auto()
     # Fuse the shared expert into the MegaMoe operator (enable_fused_mc2=3).
     # The capability states that the platform can run the shared expert inside
     # the operator; which weight/scale family that payload uses is a property of
@@ -528,6 +530,7 @@ _HARDWARE_PROFILES: Mapping[AscendDeviceType, HardwareProfile] = MappingProxyTyp
                     HardwareCapability.CANN_MEGAMOE,
                     HardwareCapability.CANN_MEGAMOE_MXFP,
                     HardwareCapability.DEEPGEMM_MEGA_MOE,
+                    HardwareCapability.DEEP_SELECT,
                     HardwareCapability.CANN_MEGAMOE_SHARED_EXPERT_FUSION,
                     HardwareCapability.DEVICE_LENGTH_FLASH_ATTN,
                     HardwareCapability.FLASH_ATTN_NPU_3,

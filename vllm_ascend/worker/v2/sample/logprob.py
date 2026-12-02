@@ -18,11 +18,14 @@
 # This file is a part of the vllm-ascend project.
 
 import torch
+from vllm.logger import init_logger
 from vllm.triton_utils import tl, triton
 from vllm.v1.outputs import LogprobsTensors
 
 from vllm_ascend.ops.triton.sample.fill_logprob_token_idx import fill_logprob_token_ids
 from vllm_ascend.ops.triton.triton_utils import get_vectorcore_num
+
+logger = init_logger(__name__)
 
 _LOG_SOFTMAX_VOCAB_BLOCK = 15 * 1024  # Tuned for the UB budget with multibuffer disabled.
 _MAX_TOPK_BLOCK = 8192
@@ -121,6 +124,29 @@ def _ranks_kernel(
             tl.store(output_ptr + req_idx, n)
 
 
+def _select_topk_indices(logits: torch.Tensor, num_logprobs: int) -> torch.Tensor | None:
+    """Select the logprob top-k ids, using DeepSelect when it is enabled."""
+    if num_logprobs <= 0:
+        return None
+    from vllm_ascend.ops.deep_select import (
+        deep_select_topk,
+        is_sampler_topk_backend_deep_select,
+        is_supported,
+    )
+
+    if is_sampler_topk_backend_deep_select():
+        if is_supported(logits, num_logprobs):
+            return deep_select_topk(logits, num_logprobs)
+        logger.warning_once(
+            "DeepSelect sampler top-k does not support this batch "
+            "(dtype=%s, vocab=%d, topk=%d); falling back to torch.topk.",
+            logits.dtype,
+            logits.shape[-1],
+            num_logprobs,
+        )
+    return torch.topk(logits, num_logprobs, dim=-1).indices
+
+
 def compute_topk_scores(
     logits: torch.Tensor,
     num_logprobs: int,
@@ -133,7 +159,7 @@ def compute_topk_scores(
 ) -> LogprobsTensors:
     assert num_logprobs >= 0
     batch_size, vocab_size = logits.shape
-    topk_indices = torch.topk(logits, num_logprobs, dim=-1).indices if num_logprobs > 0 else None
+    topk_indices = _select_topk_indices(logits, num_logprobs)
 
     # Fast path when the batch has no custom token IDs.
     if max_per_req_token_ids == 0:
