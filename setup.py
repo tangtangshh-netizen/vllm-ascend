@@ -380,8 +380,11 @@ class cmake_build_ext(build_ext):
             import shutil
 
             for root, dirs, files in os.walk(self.build_temp):
+                # Vendored extensions retain their package path.
                 if root == self.build_temp and "deepgemm_C" in dirs:
-                    dirs.remove("deepgemm_C")  # Vendored extensions retain their package path.
+                    dirs.remove("deepgemm_C")
+                if root == self.build_temp and "deep_select_C" in dirs:
+                    dirs.remove("deep_select_C")
                 for file in files:
                     if file.endswith(".so"):
                         src_path = os.path.join(root, file)
@@ -406,6 +409,11 @@ class cmake_build_ext(build_ext):
             import shutil
 
             package = os.path.join("vllm_ascend", "third_party", "deep_gemm")
+            shutil.copytree(os.path.join(self.build_lib, package), os.path.join(ROOT_DIR, package), dirs_exist_ok=True)
+        if build_deep_select:
+            import shutil
+
+            package = os.path.join("vllm_ascend", "third_party", "deep_select")
             shutil.copytree(os.path.join(self.build_lib, package), os.path.join(ROOT_DIR, package), dirs_exist_ok=True)
 
     def run(self):
@@ -433,6 +441,10 @@ except LookupError:
 
 ext_modules = []
 build_deepgemm = (
+    envs.COMPILE_CUSTOM_KERNELS
+    and hardware.device_type_from_soc_version(envs.SOC_VERSION) == hardware.AscendDeviceType.A5
+)
+build_deep_select = (
     envs.COMPILE_CUSTOM_KERNELS
     and hardware.device_type_from_soc_version(envs.SOC_VERSION) == hardware.AscendDeviceType.A5
 )
@@ -515,7 +527,16 @@ setup(
         "Topic :: Scientific/Engineering :: Information Analysis",
     ],
     # CMake stages the complete native package only for a matching target.
-    packages=find_packages(exclude=("docs", "examples", "tests*", "csrc", "vllm_ascend.third_party.deep_gemm*")),
+    packages=find_packages(
+        exclude=(
+            "docs",
+            "examples",
+            "tests*",
+            "csrc",
+            "vllm_ascend.third_party.deep_gemm*",
+            "vllm_ascend.third_party.deep_select*",
+        )
+    ),
     package_data={
         "vllm_ascend.observability.ms_metrics": ["config/*.yaml"],
     },
