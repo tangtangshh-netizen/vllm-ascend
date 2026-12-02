@@ -329,6 +329,18 @@ class TestAscendConfig(TestBase):
         self.assertFalse(config.scheduler_config.short_request_first_config.enabled)
         self.assertFalse(config.rl_config.enabled)
 
+    def test_sampler_topk_backend(self):
+        config = AscendConfig(
+            sparse_kv_offload_config=SimpleNamespace(enabled=False),
+            sampler_topk_backend="deep_select",
+        )
+        self.assertEqual(config.sampler_topk_backend, "deep_select")
+        with self.assertRaises(ValidationError):
+            AscendConfig(
+                sparse_kv_offload_config=SimpleNamespace(enabled=False),
+                sampler_topk_backend="invalid",
+            )
+
     def test_eplb_load_collection_phase_defaults_to_all(self):
         self.assertEqual(EplbConfig().load_collection_phase, "all")
 

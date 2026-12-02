@@ -33,6 +33,7 @@ from vllm_ascend.platform import (
     _validate_draft_decode_context_parallel_config,
     _validate_eplb_config,
     _validate_parallel_config,
+    _validate_sampler_topk_backend,
     _validate_sfa_dcp_kv_sp,
     _validate_target_dcp_config,
 )
@@ -67,6 +68,32 @@ def test_deepgemm_backend_hardware_guard(device):
 
         config.kernel_config = KernelConfig()
         _validate_deepgemm_mega_moe(config)
+
+
+@pytest.mark.parametrize("device", [AscendDeviceType.A3, AscendDeviceType.A5])
+def test_sampler_topk_backend_guard(device):
+    config = SimpleNamespace(additional_config={"sampler_topk_backend": "deep_select"})
+    with (
+        patch("vllm_ascend.platform.get_current_hardware_profile", return_value=get_hardware_profile(device)),
+        patch("vllm_ascend.platform.util.find_spec", return_value=object()),
+    ):
+        if device == AscendDeviceType.A3:
+            with pytest.raises(ValueError, match="Ascend 950"):
+                _validate_sampler_topk_backend(config)
+        else:
+            _validate_sampler_topk_backend(config)
+
+    with (
+        patch(
+            "vllm_ascend.platform.get_current_hardware_profile",
+            return_value=get_hardware_profile(AscendDeviceType.A5),
+        ),
+        patch("vllm_ascend.platform.util.find_spec", return_value=None),
+        pytest.raises(ValueError, match="not built"),
+    ):
+        _validate_sampler_topk_backend(config)
+
+    _validate_sampler_topk_backend(SimpleNamespace(additional_config=None))
 
 
 @pytest.mark.parametrize("block_size,interleave", [(768, 128), (768, 384), (768, 768), (1536, 768), (1536, 1536)])
