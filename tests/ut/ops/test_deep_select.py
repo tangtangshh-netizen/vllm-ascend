@@ -187,3 +187,123 @@ def test_sampler_branch_zero_topk_is_noop():
     from vllm_ascend.worker.v2.sample import logprob
 
     assert logprob._select_topk_indices(torch.randn(2, 32), 0) is None
+
+
+def _dsa_logits(rows=2, width=512, **kwargs):
+    return FakeLogits(shape=(rows, width), dtype=torch.bfloat16, **kwargs)
+
+
+def test_dsa_topk_arguments():
+    logits = _dsa_logits()
+    end = torch.zeros(2, dtype=torch.int32)
+    output = torch.zeros((2, 16), dtype=torch.int32)
+    backend = SimpleNamespace(topk=Mock(return_value=(None, output)))
+    with (
+        patch.object(ds, "get_stride_requirement", return_value=(32, 32)),
+        patch.object(ds, "load_deep_select", return_value=backend),
+    ):
+        assert ds.dsa_topk(logits, 16, end, output_idx=output) is output
+    args, kwargs = backend.topk.call_args
+    assert args[0] is logits
+    assert args[1] == 16
+    assert kwargs == {
+        "sorted": False,
+        "end": end,
+        "indices_type": torch.int32,
+        "sorted_index": True,
+        "output_idx": output,
+        "idx_oob_fill_value": -1,
+        "return_value": False,
+        "abort_when_nan_found": True,
+    }
+
+
+def test_dsa_topk_can_abort_on_nan_when_requested():
+    logits = _dsa_logits()
+    end = torch.zeros(2, dtype=torch.int32)
+    backend = SimpleNamespace(topk=Mock(return_value=(None, torch.zeros((2, 16), dtype=torch.int32))))
+    with (
+        patch.object(ds, "get_stride_requirement", return_value=(32, 32)),
+        patch.object(ds, "load_deep_select", return_value=backend),
+    ):
+        ds.dsa_topk(logits, 16, end, abort_when_nan_found=False)
+    assert backend.topk.call_args.kwargs["abort_when_nan_found"] is False
+
+
+@pytest.mark.parametrize(
+    "logits,topk,end,output,match",
+    [
+        (FakeLogits(shape=(2, 512), dtype=torch.float32), 16, torch.zeros(2, dtype=torch.int32), None, "bf16"),
+        (FakeLogits(shape=(2, 512), dtype=torch.bfloat16), 0, torch.zeros(2, dtype=torch.int32), None, "topk"),
+        (FakeLogits(shape=(2, 512), dtype=torch.bfloat16), 4097, torch.zeros(2, dtype=torch.int32), None, "topk"),
+        (
+            FakeLogits(shape=(2, 2 * 1024 * 1024), dtype=torch.bfloat16),
+            16,
+            torch.zeros(2, dtype=torch.int32),
+            None,
+            "width",
+        ),
+        (FakeLogits(shape=(2, 512), dtype=torch.bfloat16), 16, torch.zeros(2), None, "int32 end"),
+        (
+            FakeLogits(shape=(2, 512), dtype=torch.bfloat16),
+            16,
+            torch.zeros(2, dtype=torch.int32),
+            torch.zeros((2, 16), dtype=torch.int64),
+            "int32",
+        ),
+        (
+            FakeLogits(shape=(2, 512), dtype=torch.bfloat16, row_stride=513),
+            16,
+            torch.zeros(2, dtype=torch.int32),
+            None,
+            "aligned",
+        ),
+    ],
+)
+def test_dsa_topk_rejects_bad_layouts(logits, topk, end, output, match):
+    with (
+        patch.object(ds, "get_stride_requirement", return_value=(32, 32)),
+        pytest.raises(ValueError, match=match),
+    ):
+        ds.dsa_topk(logits, topk, end, output_idx=output)
+
+
+def test_dsa_topk_propagates_missing_package():
+    with (
+        patch.object(ds, "get_stride_requirement", side_effect=ds.DeepSelectUnavailable("not built")),
+        pytest.raises(ds.DeepSelectUnavailable, match="not built"),
+    ):
+        ds.dsa_topk(_dsa_logits(), 16, torch.zeros(2, dtype=torch.int32))
+
+
+def test_pad_logits_for_topk_keeps_wide_aligned_rows():
+    logits = torch.zeros((2, 512), dtype=torch.bfloat16)
+    with patch.object(ds, "get_stride_requirement", return_value=(32, 32)):
+        assert ds.pad_logits_for_topk(logits, 16) is logits
+
+
+def test_pad_logits_for_topk_pads_short_rows():
+    logits = torch.tensor([[1.0, 2.0, 3.0], [4.0, 5.0, 6.0]], dtype=torch.bfloat16)
+    with patch.object(ds, "get_stride_requirement", return_value=(32, 32)):
+        padded = ds.pad_logits_for_topk(logits, 16)
+    assert padded.shape == (2, 16)
+    assert padded[:, :3].tolist() == logits.tolist()
+    assert torch.isinf(padded[:, 3:]).all()
+    assert (padded[:, 3:] < 0).all()
+
+
+def test_pad_logits_for_topk_rounds_unaligned_wide_rows():
+    logits = torch.zeros((4, 20), dtype=torch.bfloat16)
+    assert logits.shape == (4, 20)
+    with patch.object(ds, "get_stride_requirement", return_value=(32, 32)):
+        padded = ds.pad_logits_for_topk(logits, 16)
+    assert padded.shape == (4, 32)
+    assert torch.equal(padded[:, :20], logits)
+    assert torch.isinf(padded[:, 20:]).all()
+
+
+def test_pad_logits_for_topk_rejects_bad_inputs():
+    with pytest.raises(ValueError, match="bf16"):
+        ds.pad_logits_for_topk(torch.zeros((2, 16), dtype=torch.float32), 16)
+    with pytest.raises(ValueError, match="topk"):
+        ds.pad_logits_for_topk(torch.zeros((2, 16), dtype=torch.bfloat16), 0)

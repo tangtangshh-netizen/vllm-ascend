@@ -692,8 +692,8 @@ class AscendDSAV41Impl:
         source_cache = source_layer.kv_cache
         if self.role.uses_candidate_filter and getattr(attn.indexer, "packed_cache_ops", None) is not None:
             folded_name = self.index_k_source_prefix + "_folded"
-            folded_cache = context[folded_name].kv_cache
-            source_cache = (*source_cache, folded_cache)
+            if folded_name in context:
+                source_cache = (*source_cache, context[folded_name].kv_cache)
         assert prepared_indexer is not None
         if prepared_indexer.quantize_done is not None:
             torch.npu.current_stream().wait_event(prepared_indexer.quantize_done)
@@ -713,6 +713,7 @@ class AscendDSAV41Impl:
             candidate_lengths=(None if shared.candidate_lengths is None else shared.candidate_lengths[:num_tokens]),
             topk_lengths=(None if shared.topk_lengths is None else shared.topk_lengths[:num_tokens]),
             indices_output=shared.topk_indices[:num_tokens],
+            runtime=getattr(shared, "dsa_runtime", None),
         )
         # An empty long-context cache does not write the stable output buffer.
         if selected.shape[1] == 0:

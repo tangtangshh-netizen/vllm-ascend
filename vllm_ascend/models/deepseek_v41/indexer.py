@@ -20,7 +20,10 @@ from vllm_ascend.models.deepseek_v41.cache_config import (
     make_folded_index_cache_spec,
     make_index_cache_spec,
     uses_a5_packed_cache,
+    uses_deep_select,
 )
+from vllm_ascend.ops import dsa_candidate, dsa_deepgemm
+from vllm_ascend.ops.deep_select import dsa_topk, pad_logits_for_topk
 from vllm_ascend.ops.triton.fold_indexer_cache import fold_indexer_cache_rows
 from vllm_ascend.ops.triton.prepare_indexer_indices import (
     prepare_indexer_indices,
@@ -62,6 +65,7 @@ class DeepseekV41Indexer(nn.Module):
         super().__init__()
         self.owns_k = owns_k
         self.packed_cache_ops = DeviceOperator.get_dsv41_packed_cache_ops()
+        self.deep_select = uses_deep_select(vllm_config)
         self.compress_ratio = compress_ratio
         self.n_heads = int(config.index_n_heads)
         self.width = int(config.index_head_dim)
@@ -124,7 +128,7 @@ class DeepseekV41Indexer(nn.Module):
                     f"{prefix}.k_cache_folded",
                     make_folded_index_cache_spec(block_size=vllm_config.cache_config.block_size),
                 )
-                if is_candidate_source and uses_a5_packed_cache()
+                if is_candidate_source and uses_a5_packed_cache() and not self.deep_select
                 else None
             )
 
@@ -229,12 +233,198 @@ class DeepseekV41Indexer(nn.Module):
         DeviceOperator.apply_partial_rotary_inplace(query, cos, sin, start=self.width - self.rope_width, end=self.width)
 
     def project_weights(self, hidden_states):
-        return self._output(self.weights_proj, hidden_states).float() * self.weights_scale
+        weights = self._output(self.weights_proj, hidden_states)
+        if self.deep_select:
+            # Top-k only needs the ordering; a positive constant scale would not
+            # change it, so skip the fp32 cast and multiply.
+            return weights.to(torch.bfloat16)
+        return weights.float() * self.weights_scale
 
     def quantize_query(self, query):
         if self.packed_cache_ops is not None:
             return quantize_mxfp4_indexer(query)
         return quantize_indexer_query(query)
+
+    @staticmethod
+    def _deep_select_paged_inputs(source_metadata, positions, rows, compress_ratio):
+        """Build per-token paged-MQA bounds, request ids and block tables."""
+        num_reqs = int(source_metadata.num_reqs)
+        query_start_loc = source_metadata.query_start_loc[: num_reqs + 1]
+        counts = (query_start_loc[1:] - query_start_loc[:-1]).to(torch.int64)
+        query_indices = torch.repeat_interleave(
+            torch.arange(num_reqs, dtype=torch.int32, device=positions.device),
+            counts,
+            output_size=rows,
+        )
+        block_table = source_metadata.block_table[:num_reqs][query_indices.long()]
+        context_lens = ((positions[:rows].to(torch.int32) + 1) // compress_ratio).unsqueeze(1)
+        max_context_len = max(1, (int(source_metadata.max_seq_len) + compress_ratio - 1) // compress_ratio)
+        return context_lens, query_indices, block_table, max_context_len
+
+    def _deep_select_candidate_consumer(
+        self,
+        positions,
+        rows,
+        source_cache,
+        context_lens,
+        query_indices,
+        block_table,
+        q_data,
+        q_scale,
+        weights,
+        candidates,
+        candidate_topk_blocks,
+        candidate_block_size,
+        topk_lengths,
+        indices_output,
+        runtime,
+    ):
+        """Sparse top-k inside the candidate group published by the source."""
+        candidate_blocks = runtime.get_candidate_blocks()
+        if candidate_blocks is None:
+            # A consumer-only PP stage receives the group through the shared
+            # candidate buffer instead of a local source layer.
+            candidate_blocks = candidates[:, 0]
+        candidate_blocks = candidate_blocks[:rows]
+        if candidate_blocks.shape[1] != candidate_topk_blocks:
+            raise ValueError(
+                f"candidate width mismatch: expected {candidate_topk_blocks}, got {candidate_blocks.shape[1]}"
+            )
+        page_kv = source_cache[0].shape[1]
+        if page_kv % candidate_block_size:
+            raise ValueError("candidate blocks must not cross index cache pages")
+        schedule_key = (
+            "paged",
+            self.compress_ratio,
+            page_kv,
+            candidate_block_size,
+            candidate_topk_blocks,
+            q_data.dtype,
+        )
+        schedule = runtime.get_sparse_schedule(schedule_key)
+        if schedule is None:
+            schedule = dsa_deepgemm.paged_sparse_mqa_logits_metadata(
+                context_lens,
+                block_table,
+                query_indices,
+                page_kv,
+                candidate_blocks,
+                q_data.dtype,
+                candidate_block_size,
+            )
+            runtime.set_sparse_schedule(schedule_key, schedule)
+        compact_lens = runtime.get_candidate_compact_lens()
+        if compact_lens is None:
+            compact_lens = dsa_candidate.get_candidate_compact_lens(
+                candidate_blocks, context_lens.squeeze(1), candidate_block_size
+            )
+            runtime.set_candidate_compact_lens(compact_lens)
+        compact_lens = compact_lens[:rows]
+        kv_cache = dsa_deepgemm.fused_paged_index_cache_view(source_cache[0], source_cache[1])
+        logits = dsa_deepgemm.paged_sparse_mqa_logits(
+            q_data,
+            q_scale,
+            kv_cache,
+            weights,
+            schedule,
+            candidate_topk_blocks,
+            candidate_block_size,
+        )
+        selected = dsa_topk(logits, self.index_topk, compact_lens, output_idx=indices_output)
+        dsa_candidate.restore_candidate_indices_inplace(selected, candidate_blocks, candidate_block_size)
+        # DeepSelect returns ascending indices inside the exact compact prefix and
+        # fills the rest with -1, so filtering/sorting in prepare is redundant.
+        if topk_lengths is not None:
+            topk_lengths.copy_(compact_lens.clamp_max(self.index_topk).unsqueeze(1))
+        return selected, candidates
+
+    def _select_projected_deep_select(
+        self,
+        query,
+        weights,
+        positions,
+        source_cache,
+        source_metadata,
+        *,
+        is_candidate_source,
+        uses_candidate_filter,
+        candidate_topk_blocks,
+        candidate_block_size,
+        candidates,
+        candidate_lengths,
+        topk_lengths,
+        indices_output,
+        quantized_query,
+        query_scale,
+        runtime,
+    ):
+        """DeepGEMM MQA logits + DeepSelect for dense and candidate layers."""
+        rows = query.shape[0]
+        if quantized_query is None:
+            quantized_query, query_scale = self.quantize_query(query)
+
+        context_lens, query_indices, block_table, max_context_len = self._deep_select_paged_inputs(
+            source_metadata, positions, rows, self.compress_ratio
+        )
+        q_data, q_scale = dsa_deepgemm.prepare_paged_query(quantized_query, query_scale)
+        weights_bf16 = weights.to(torch.bfloat16).contiguous()
+        if uses_candidate_filter:
+            return self._deep_select_candidate_consumer(
+                positions,
+                rows,
+                source_cache,
+                context_lens,
+                query_indices,
+                block_table,
+                q_data,
+                q_scale,
+                weights_bf16,
+                candidates,
+                candidate_topk_blocks,
+                candidate_block_size,
+                topk_lengths,
+                indices_output,
+                runtime,
+            )
+
+        kv_cache = dsa_deepgemm.fused_paged_index_cache_view(source_cache[0], source_cache[1])
+        schedule = runtime.get_dense_schedule(self.compress_ratio)
+        if schedule is None:
+            schedule = dsa_deepgemm.paged_mqa_logits_metadata(context_lens, self.n_heads, query_indices)
+            runtime.set_dense_schedule(self.compress_ratio, schedule)
+        logits = dsa_deepgemm.paged_mqa_logits(
+            q_data,
+            q_scale,
+            kv_cache,
+            weights_bf16,
+            context_lens,
+            block_table,
+            schedule,
+            max_context_len,
+            query_indices,
+        )
+        candidate_out = candidates
+        if is_candidate_source:
+            block_scores, valid_blocks = dsa_candidate.candidate_block_max(
+                logits,
+                context_lens.squeeze(1),
+                candidate_block_size,
+                min_blocks=candidate_topk_blocks,
+            )
+            candidate_view = candidates[:, 0]
+            dsa_topk(block_scores, candidate_topk_blocks, valid_blocks, output_idx=candidate_view)
+            if candidate_lengths is not None:
+                candidate_lengths.copy_(valid_blocks.clamp_max(candidate_topk_blocks).unsqueeze(1))
+            runtime.begin_candidate_group(candidate_view)
+        token_logits = logits
+        if max_context_len < self.index_topk:
+            token_logits = pad_logits_for_topk(logits, self.index_topk)
+        selected = dsa_topk(token_logits, self.index_topk, context_lens.squeeze(1), output_idx=indices_output)
+        # end is the exact visible compressed length and sorted_index=True keeps
+        # the output ascending, so no extra filter/sort pass is needed.
+        if topk_lengths is not None:
+            topk_lengths.copy_(context_lens.clamp_max(self.index_topk))
+        return selected, candidate_out
 
     def select_projected(
         self,
@@ -254,6 +444,7 @@ class DeepseekV41Indexer(nn.Module):
         indices_output=None,
         quantized_query=None,
         query_scale=None,
+        runtime=None,
     ):
         """Run QLI V2 on paged INT8 K; candidates are block IDs, not positions.
 
@@ -287,6 +478,28 @@ class DeepseekV41Indexer(nn.Module):
             if is_candidate_source:
                 candidates = torch.full(candidate_shape, -1, dtype=torch.int32, device=query.device)
             return selected, candidates
+
+        if self.deep_select:
+            if runtime is None:
+                raise RuntimeError("DeepSelect DSA path requires the shared DSA runtime cache")
+            return self._select_projected_deep_select(
+                query,
+                weights,
+                positions,
+                source_cache,
+                source_metadata,
+                is_candidate_source=is_candidate_source,
+                uses_candidate_filter=uses_candidate_filter,
+                candidate_topk_blocks=candidate_topk_blocks,
+                candidate_block_size=candidate_block_size,
+                candidates=candidates,
+                candidate_lengths=candidate_lengths,
+                topk_lengths=topk_lengths,
+                indices_output=indices_output,
+                quantized_query=quantized_query,
+                query_scale=query_scale,
+                runtime=runtime,
+            )
 
         if self.packed_cache_ops is not None:
             return self.packed_cache_ops.run_a5_indexer(

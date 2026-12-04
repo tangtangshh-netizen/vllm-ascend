@@ -130,3 +130,27 @@ def test_explicit_native_toolchain_is_preserved(monkeypatch):
     assert env["CXX"] == "/custom/bin/clang++"
     assert env["CFLAGS"] == "-O2"
     assert env["LDFLAGS"] == "-Wl,--as-needed"
+
+
+def test_cann_assert_include_is_patched_once(tmp_path):
+    builder = load_file("test_builder_patch", ROOT / "tools/deepgemm/build.py")
+    header = tmp_path / "deep_gemm/include/deep_gemm/ascend.hpp"
+    header.parent.mkdir(parents=True)
+    header.write_text("#pragma once\n\n#include <c_api/asc_simd.h>\n", encoding="utf-8")
+
+    builder.patch_cann_assert_include(tmp_path)
+    patched = header.read_text(encoding="utf-8")
+    builder.patch_cann_assert_include(tmp_path)
+
+    assert header.read_text(encoding="utf-8") == patched
+    assert patched.count(builder._ASC_ASSERT_INCLUDE) == 1
+
+
+def test_cann_assert_patch_rejects_unknown_layout(tmp_path):
+    builder = load_file("test_builder_patch", ROOT / "tools/deepgemm/build.py")
+    header = tmp_path / "deep_gemm/include/deep_gemm/ascend.hpp"
+    header.parent.mkdir(parents=True)
+    header.write_text("#pragma once\n", encoding="utf-8")
+
+    with pytest.raises(RuntimeError, match="Unexpected DeepGEMM ascend.hpp layout"):
+        builder.patch_cann_assert_include(tmp_path)

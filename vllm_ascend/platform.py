@@ -803,6 +803,7 @@ class NPUPlatform(Platform):
 
         _validate_target_dcp_config(vllm_config)
         _validate_deepseek_v41_adaptive_config(vllm_config)
+        _validate_sparse_indexer_topk_backend(vllm_config)
         _validate_draft_decode_context_parallel_config(vllm_config)
         _validate_parallel_config(vllm_config)
         _validate_engram_config(vllm_config)
@@ -2468,6 +2469,129 @@ def _validate_sampler_topk_backend(vllm_config: VllmConfig) -> None:
             "additional_config.sampler_topk_backend='deep_select' requested, but the bundled "
             "DeepSelect package is not built. Rebuild vllm-ascend on Ascend 950 with "
             "COMPILE_CUSTOM_KERNELS=1."
+        )
+
+
+def _validate_sparse_indexer_topk_backend(vllm_config: VllmConfig) -> None:
+    kernel_config = getattr(vllm_config, "kernel_config", None)
+    if getattr(kernel_config, "sparse_indexer_topk_backend", "auto") != "deep_select":
+        return
+
+    if not get_current_hardware_profile().supports(HardwareCapability.DEEP_SELECT):
+        raise ValueError(
+            "kernel_config.sparse_indexer_topk_backend='deep_select' is only supported on Ascend 950 (A5)."
+        )
+
+    model_config = getattr(vllm_config, "model_config", None)
+    if model_config is None or is_draft_config_context():
+        return
+    if _get_deepseek_v4_variant(model_config) != "V4.1":
+        raise ValueError(
+            "kernel_config.sparse_indexer_topk_backend='deep_select' requires a DeepSeek V4.1 model."
+        )
+
+    parallel_config = vllm_config.parallel_config
+    if (
+        getattr(parallel_config, "prefill_context_parallel_size", 1) != 1
+        or getattr(parallel_config, "decode_context_parallel_size", 1) != 1
+    ):
+        raise ValueError(
+            "kernel_config.sparse_indexer_topk_backend='deep_select' does not support PCP or DCP yet."
+        )
+    if getattr(vllm_config, "speculative_config", None) is not None:
+        raise ValueError(
+            "kernel_config.sparse_indexer_topk_backend='deep_select' does not support "
+            "MTP/DSpark speculative decoding yet."
+        )
+
+    text_config = getattr(model_config, "hf_text_config", None)
+    ratios = getattr(text_config, "compress_ratios", None) if text_config is not None else None
+    if not ratios:
+        raise ValueError(
+            "kernel_config.sparse_indexer_topk_backend='deep_select' requires compress_ratios in the model config."
+        )
+    block_size = getattr(vllm_config.cache_config, "block_size", None) or 128
+    for ratio in ratios:
+        if not ratio:
+            continue
+        page_size = block_size // ratio
+        if block_size % ratio or page_size not in (64, 128):
+            raise ValueError(
+                "kernel_config.sparse_indexer_topk_backend='deep_select' requires "
+                f"block_size / compress_ratio in (64, 128), got {block_size} / {ratio}."
+            )
+
+    index_topk = int(getattr(text_config, "index_topk", 0) or 0)
+    if index_topk <= 0 or index_topk > 2048 or index_topk % 8:
+        raise ValueError(
+            "kernel_config.sparse_indexer_topk_backend='deep_select' requires "
+            f"1 <= index_topk <= 2048 and index_topk % 8 == 0, got {index_topk}."
+        )
+
+    candidate_blocks = int(getattr(text_config, "candidate_topk_blocks", 0) or 0)
+    candidate_size = int(getattr(text_config, "candidate_block_size", 0) or 0)
+    if candidate_blocks:
+        if candidate_size not in (8, 16):
+            raise ValueError(
+                "kernel_config.sparse_indexer_topk_backend='deep_select' requires candidate_block_size "
+                f"in (8, 16) yet; got {candidate_size}."
+            )
+        if candidate_blocks > 4096 or candidate_blocks % 8:
+            raise ValueError(
+                "kernel_config.sparse_indexer_topk_backend='deep_select' requires "
+                f"candidate_topk_blocks <= 4096 and % 8 == 0, got {candidate_blocks}."
+            )
+        if candidate_blocks * candidate_size < index_topk:
+            raise ValueError(
+                "kernel_config.sparse_indexer_topk_backend='deep_select' requires candidate capacity "
+                f"({candidate_blocks} * {candidate_size}) >= index_topk ({index_topk})."
+            )
+        max_model_len = int(getattr(model_config, "max_model_len", 0) or 0)
+        if max_model_len:
+            for ratio in ratios:
+                if not ratio:
+                    continue
+                available_blocks = (max_model_len // ratio + candidate_size - 1) // candidate_size
+                if candidate_blocks > available_blocks:
+                    raise ValueError(
+                        "kernel_config.sparse_indexer_topk_backend='deep_select' requires "
+                        f"candidate_topk_blocks ({candidate_blocks}) <= available blocks "
+                        f"({available_blocks}) at ratio {ratio}."
+                    )
+        candidate_source = int(getattr(text_config, "candidate_source_layer_id", -1) or -1)
+        index_sources = getattr(text_config, "index_source_layer_ids", None) or ()
+        if 0 <= candidate_source < len(ratios):
+            source_ratio = ratios[candidate_source]
+            for layer in index_sources:
+                if candidate_source <= layer < len(ratios) and ratios[layer] and ratios[layer] != source_ratio:
+                    raise ValueError(
+                        "kernel_config.sparse_indexer_topk_backend='deep_select' requires candidate "
+                        "source and consumers to share compress_ratio."
+                    )
+        for ratio in ratios:
+            if not ratio or block_size % ratio:
+                continue
+            page_size = block_size // ratio
+            if page_size % candidate_size or candidate_blocks % (page_size // candidate_size):
+                raise ValueError(
+                    "kernel_config.sparse_indexer_topk_backend='deep_select' requires candidate blocks "
+                    f"not to cross index cache pages (page={page_size}, block={candidate_size})."
+                )
+
+    if util.find_spec("vllm_ascend.third_party.deep_gemm") is None:
+        raise ValueError(
+            "kernel_config.sparse_indexer_topk_backend='deep_select' requested, but the bundled "
+            "DeepGEMM package is not built. Rebuild vllm-ascend on Ascend 950 with COMPILE_CUSTOM_KERNELS=1."
+        )
+    if util.find_spec("vllm_ascend.third_party.deep_select") is None:
+        raise ValueError(
+            "kernel_config.sparse_indexer_topk_backend='deep_select' requested, but the bundled "
+            "DeepSelect package is not built. Rebuild vllm-ascend on Ascend 950 with COMPILE_CUSTOM_KERNELS=1."
+        )
+    if util.find_spec("deep_select") is not None:
+        logger.warning_once(
+            "A standalone `deep_select` installation was found. The DSA indexer uses the bundled "
+            "DeepSelect build; importing the standalone package in this process will be refused."
         )
 
 

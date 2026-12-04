@@ -117,3 +117,79 @@ def deep_select_topk(logits: torch.Tensor, topk: int) -> torch.Tensor:
         abort_when_nan_found=False,
     )
     return indices
+
+
+def dsa_topk(
+    logits: torch.Tensor,
+    topk: int,
+    end: torch.Tensor,
+    *,
+    output_idx: torch.Tensor | None = None,
+    abort_when_nan_found: bool = True,
+) -> torch.Tensor:
+    """DSA indexer top-k over DeepGEMM bf16 logits.
+
+    ``end`` is mandatory: DeepGEMM only writes the valid ``[0, end)`` prefix of
+    each row, so columns beyond it contain uninitialized data. ``sorted_index``
+    keeps the output ascending and makes candidate-block columns a valid prefix.
+    """
+    if logits.dim() != 2 or logits.dtype != torch.bfloat16:
+        raise ValueError(f"DSA top-k expects 2D bf16 logits, got {logits.dim()}D {logits.dtype}")
+    if topk <= 0 or topk > _MAX_TOPK or topk > logits.shape[1]:
+        raise ValueError(f"DSA top-k expects 1 <= topk <= min(width, {_MAX_TOPK}), got {topk}")
+    if logits.shape[1] >= _MAX_VOCAB_SIZE:
+        raise ValueError(f"DSA top-k width must be < {_MAX_VOCAB_SIZE}, got {logits.shape[1]}")
+    if logits.device.type != "npu" or logits.stride(1) != 1:
+        raise ValueError("DSA top-k expects contiguous NPU logits with stride(1) == 1")
+    input_align, output_align = get_stride_requirement()
+    if logits.stride(0) * logits.element_size() % input_align != 0:
+        raise ValueError(f"DSA top-k logits row stride must be {input_align}B aligned")
+    rows = logits.shape[0]
+    if end.dtype != torch.int32 or end.shape != (rows,) or end.stride(0) != 1:
+        raise ValueError(f"DSA top-k expects contiguous int32 end[{rows}], got {end.dtype} {tuple(end.shape)}")
+    if output_idx is not None:
+        if output_idx.dtype != torch.int32 or output_idx.shape[0] < rows or output_idx.shape[1] < topk:
+            raise ValueError(f"DSA top-k output_idx must be int32 [>= {rows}, >= {topk}]")
+        if output_idx.stride(1) != 1 or output_idx.stride(0) * output_idx.element_size() % output_align != 0:
+            raise ValueError(f"DSA top-k output_idx row stride must be contiguous and {output_align}B aligned")
+
+    _, indices = load_deep_select().topk(
+        logits,
+        topk,
+        sorted=False,
+        end=end,
+        indices_type=torch.int32,
+        sorted_index=True,
+        output_idx=output_idx,
+        idx_oob_fill_value=-1,
+        return_value=False,
+        abort_when_nan_found=abort_when_nan_found,
+    )
+    return indices
+
+
+def pad_logits_for_topk(logits: torch.Tensor, topk: int) -> torch.Tensor:
+    """Pad bf16 logits to a DeepSelect-compatible top-k width.
+
+    DeepSelect requires ``topk <= logits.shape[1]``. Short decode prefixes can
+    be narrower than ``index_topk``; pad them with ``-inf`` instead of sorting a
+    separate reference, so the kernel keeps its NaN fail-fast and graph capture
+    stays free of scalar synchronizations. Padding also rounds the row to the
+    32B input alignment. When the input already satisfies both constraints the
+    original tensor is returned unchanged.
+    """
+    if logits.dim() != 2 or logits.dtype != torch.bfloat16 or logits.stride(1) != 1:
+        raise ValueError("logits padding expects 2D contiguous-column bf16 logits")
+    if topk <= 0 or topk > _MAX_TOPK:
+        raise ValueError(f"logits padding expects 1 <= topk <= {_MAX_TOPK}, got {topk}")
+    rows, width = logits.shape
+    input_align, _ = get_stride_requirement()
+    row_bytes = logits.stride(0) * logits.element_size()
+    if width >= topk and row_bytes % input_align == 0:
+        return logits
+    element_align = input_align // logits.element_size()
+    padded_width = max(width, topk)
+    padded_width = (padded_width + element_align - 1) // element_align * element_align
+    padded = torch.full((rows, padded_width), -torch.inf, dtype=torch.bfloat16, device=logits.device)
+    padded[:, :width] = logits
+    return padded

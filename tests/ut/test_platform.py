@@ -34,6 +34,7 @@ from vllm_ascend.platform import (
     _validate_eplb_config,
     _validate_parallel_config,
     _validate_sampler_topk_backend,
+    _validate_sparse_indexer_topk_backend,
     _validate_sfa_dcp_kv_sp,
     _validate_target_dcp_config,
 )
@@ -3071,3 +3072,178 @@ class TestNarrowVisibleDevices(TestBase):
             args = parser.parse_args(["--device-ids", "1", "--data-parallel-backend", "ray"])
             self.assertEqual(os.environ["ASCEND_RT_VISIBLE_DEVICES"], "4,5")
         self.assertEqual(args.device_ids, [1])
+
+
+def _dsa_platform_config(**overrides):
+    text_config = SimpleNamespace(
+        model_type="deepseek_v41",
+        compress_ratios=[0, 2, 1],
+        index_topk=512,
+    )
+    config = SimpleNamespace(
+        kernel_config=KernelConfig(sparse_indexer_topk_backend="deep_select"),
+        model_config=SimpleNamespace(
+            architecture="DeepseekV41ForCausalLM",
+            hf_config=text_config,
+            hf_text_config=text_config,
+        ),
+        parallel_config=SimpleNamespace(prefill_context_parallel_size=1, decode_context_parallel_size=1),
+        cache_config=SimpleNamespace(block_size=128),
+        speculative_config=None,
+    )
+    for name, value in overrides.items():
+        setattr(config, name, value)
+    return config
+
+
+def _bundled_specs(name):
+    if name in ("vllm_ascend.third_party.deep_gemm", "vllm_ascend.third_party.deep_select"):
+        return object()
+    return None
+
+
+@pytest.mark.parametrize(
+    "overrides,match",
+    [
+        (
+            {"model_config": SimpleNamespace(hf_config=SimpleNamespace(model_type="deepseek_v4"), hf_text_config=None)},
+            "V4.1",
+        ),
+        (
+            {"parallel_config": SimpleNamespace(prefill_context_parallel_size=2, decode_context_parallel_size=1)},
+            "PCP",
+        ),
+        (
+            {"parallel_config": SimpleNamespace(prefill_context_parallel_size=1, decode_context_parallel_size=2)},
+            "DCP",
+        ),
+        ({"speculative_config": SimpleNamespace(method="mtp")}, "MTP/DSpark"),
+        ({"cache_config": SimpleNamespace(block_size=64)}, "block_size / compress_ratio"),
+    ],
+)
+def test_sparse_indexer_backend_guard(overrides, match):
+    config = _dsa_platform_config(**overrides)
+    with (
+        patch(
+            "vllm_ascend.platform.get_current_hardware_profile",
+            return_value=get_hardware_profile(AscendDeviceType.A5),
+        ),
+        patch("vllm_ascend.platform.util.find_spec", side_effect=_bundled_specs),
+        pytest.raises(ValueError, match=match),
+    ):
+        _validate_sparse_indexer_topk_backend(config)
+
+
+def test_sparse_indexer_backend_accepts_valid_v41_config():
+    config = _dsa_platform_config()
+    with (
+        patch(
+            "vllm_ascend.platform.get_current_hardware_profile",
+            return_value=get_hardware_profile(AscendDeviceType.A5),
+        ),
+        patch("vllm_ascend.platform.util.find_spec", side_effect=_bundled_specs),
+    ):
+        _validate_sparse_indexer_topk_backend(config)
+
+
+def test_sparse_indexer_backend_rejects_a3_and_missing_packages():
+    config = _dsa_platform_config()
+    with (
+        patch(
+            "vllm_ascend.platform.get_current_hardware_profile",
+            return_value=get_hardware_profile(AscendDeviceType.A3),
+        ),
+        pytest.raises(ValueError, match="Ascend 950"),
+    ):
+        _validate_sparse_indexer_topk_backend(config)
+
+    with (
+        patch(
+            "vllm_ascend.platform.get_current_hardware_profile",
+            return_value=get_hardware_profile(AscendDeviceType.A5),
+        ),
+        patch("vllm_ascend.platform.util.find_spec", return_value=None),
+        pytest.raises(ValueError, match="DeepGEMM"),
+    ):
+        _validate_sparse_indexer_topk_backend(config)
+
+
+def test_sparse_indexer_backend_auto_is_noop():
+    _validate_sparse_indexer_topk_backend(SimpleNamespace(kernel_config=KernelConfig()))
+
+
+def _candidate_platform_config(**text_overrides):
+    values = {
+        "model_type": "deepseek_v41",
+        "compress_ratios": [0, 2, 2, 1],
+        "index_topk": 512,
+        "candidate_topk_blocks": 64,
+        "candidate_block_size": 8,
+        "candidate_source_layer_id": 1,
+        "index_source_layer_ids": [1, 2],
+    }
+    values.update(text_overrides)
+    text_config = SimpleNamespace(**values)
+    return _dsa_platform_config(
+        model_config=SimpleNamespace(
+            architecture="DeepseekV41ForCausalLM",
+            hf_config=text_config,
+            hf_text_config=text_config,
+        )
+    )
+
+
+def test_sparse_indexer_backend_accepts_candidate_config():
+    config = _candidate_platform_config()
+    with (
+        patch(
+            "vllm_ascend.platform.get_current_hardware_profile",
+            return_value=get_hardware_profile(AscendDeviceType.A5),
+        ),
+        patch("vllm_ascend.platform.util.find_spec", side_effect=_bundled_specs),
+    ):
+        _validate_sparse_indexer_topk_backend(config)
+
+
+@pytest.mark.parametrize(
+    "overrides,match",
+    [
+        ({"candidate_block_size": 4}, "candidate_block_size"),
+        ({"candidate_topk_blocks": 12}, "candidate_topk_blocks"),
+        ({"index_topk": 513}, "index_topk % 8"),
+        ({"index_topk": 1024}, "candidate capacity"),
+        ({"index_topk": 64, "candidate_topk_blocks": 8, "compress_ratios": [0, 2, 2, 1]}, "not to cross"),
+        (
+            {
+                "compress_ratios": [0, 2, 1, 1],
+                "index_source_layer_ids": [1, 2],
+            },
+            "share compress_ratio",
+        ),
+    ],
+)
+def test_sparse_indexer_backend_rejects_bad_candidate_config(overrides, match):
+    config = _candidate_platform_config(**overrides)
+    with (
+        patch(
+            "vllm_ascend.platform.get_current_hardware_profile",
+            return_value=get_hardware_profile(AscendDeviceType.A5),
+        ),
+        patch("vllm_ascend.platform.util.find_spec", side_effect=_bundled_specs),
+        pytest.raises(ValueError, match=match),
+    ):
+        _validate_sparse_indexer_topk_backend(config)
+
+
+def test_sparse_indexer_backend_rejects_candidate_blocks_beyond_model_len():
+    config = _candidate_platform_config(index_topk=64, candidate_topk_blocks=64)
+    config.model_config.max_model_len = 512
+    with (
+        patch(
+            "vllm_ascend.platform.get_current_hardware_profile",
+            return_value=get_hardware_profile(AscendDeviceType.A5),
+        ),
+        patch("vllm_ascend.platform.util.find_spec", side_effect=_bundled_specs),
+        pytest.raises(ValueError, match="available blocks"),
+    ):
+        _validate_sparse_indexer_topk_backend(config)

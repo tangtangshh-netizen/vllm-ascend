@@ -42,6 +42,12 @@ def uses_a5_packed_cache() -> bool:
     return get_current_hardware_profile().supports(HardwareCapability.DSV41_PACKED_CACHE)
 
 
+def uses_deep_select(vllm_config) -> bool:
+    """Whether the DSA indexer runs the DeepGEMM + DeepSelect backend."""
+    kernel_config = getattr(vllm_config, "kernel_config", None)
+    return getattr(kernel_config, "sparse_indexer_topk_backend", "auto") == "deep_select"
+
+
 def make_swa_cache_spec(*, block_size, window_size, head_size, dtype, cache_dtype, bounded_replay=False):
     if uses_a5_packed_cache():
         if head_size != MLA_HEAD_DIM:

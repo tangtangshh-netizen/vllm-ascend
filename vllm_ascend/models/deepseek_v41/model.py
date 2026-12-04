@@ -105,9 +105,11 @@ from .cache_config import (
     make_mla_cache_spec,
     make_swa_cache_spec,
     uses_a5_packed_cache,
+    uses_deep_select,
 )
 from .compressor import DeepseekV41Compressor
 from .decoder_replay_layers import make_decoder_replay
+from .dsa_runtime import DeepseekV41DSARuntime
 from .engram import (
     create_engram_hash_state,
     engram_cpu_offload,
@@ -585,16 +587,27 @@ class DeepseekV41Topology:
 class DeepseekV41SharedAttentionState:
     """Per-forward handoff between index sources and their consumer layers."""
 
-    def __init__(self, topk_indices, candidates, candidate_lengths=None, topk_lengths=None):
+    def __init__(
+        self,
+        topk_indices,
+        candidates,
+        candidate_lengths=None,
+        topk_lengths=None,
+        dsa_runtime=None,
+    ):
         self.topk_indices = topk_indices
         self.candidates = candidates
         self.candidate_lengths = candidate_lengths
         self.topk_lengths = topk_lengths
+        # Optional DeepSelect indexer caches. The fused QLI path leaves this
+        # object empty; the DeepGEMM + DeepSelect path reuses it per forward.
+        self.dsa_runtime = DeepseekV41DSARuntime() if dsa_runtime is None else dsa_runtime
 
     def reset(self):
         # Source layers overwrite the active rows before any consumer reads
         # them. Keeping the storage intact avoids replay depending on Python
         # state mutation and preserves a fixed address for ACL Graph.
+        self.dsa_runtime.reset()
         return None
 
 
@@ -686,6 +699,7 @@ class V41PPCacheHandler(PPDependencyTransport):
         # Keep the leading local-token extent required by PP tensor slicing.
         row_shape = (pcp_size,) if pcp_size > 1 else ()
         self.remote_caches = nn.ModuleDict()
+        deep_select = uses_deep_select(vllm_config)
         cache_specs = {}
         for source in sorted(set(incoming.cache_sources + outgoing.cache_sources)):
             ratio = config.compress_ratios[source]
@@ -710,7 +724,7 @@ class V41PPCacheHandler(PPDependencyTransport):
             if source in incoming.cache_sources:
                 self.remote_caches[f"{source}_long"] = DeepseekV41CacheLayer(vllm_config, long_prefix, long_spec)
                 self.remote_caches[f"{source}_index"] = DeepseekV41CacheLayer(vllm_config, index_prefix, index_spec)
-                if uses_a5_packed_cache() and source == config.candidate_source_layer_id:
+                if uses_a5_packed_cache() and source == config.candidate_source_layer_id and not deep_select:
                     self.remote_caches[f"{source}_folded"] = DeepseekV41CacheLayer(
                         vllm_config, index_prefix + "_folded", make_folded_index_cache_spec(block_size=block_size)
                     )
