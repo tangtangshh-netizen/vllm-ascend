@@ -52,7 +52,7 @@ def clear_caches():
 
 def test_loader_rejects_top_level_package(monkeypatch):
     monkeypatch.setitem(sys.modules, "deep_select", SimpleNamespace())
-    with pytest.raises(RuntimeError, match="top-level"):
+    with pytest.raises(ds.DeepSelectConflict, match="top-level"):
         ds.load_deep_select()
 
 
@@ -61,7 +61,7 @@ def test_loader_reports_unbuilt_bundled_package(monkeypatch):
         raise ModuleNotFoundError(name=name)
 
     monkeypatch.setattr(ds.importlib, "import_module", raise_missing)
-    with pytest.raises(RuntimeError, match="was not built"):
+    with pytest.raises(ds.DeepSelectUnavailable, match="was not built"):
         ds.load_deep_select()
 
 
@@ -102,8 +102,32 @@ def test_is_supported(logits, topk, expected):
 
 
 def test_is_supported_falls_back_when_package_missing():
-    with patch.object(ds, "get_stride_requirement", side_effect=RuntimeError("not built")):
+    with patch.object(ds, "get_stride_requirement", side_effect=ds.DeepSelectUnavailable("not built")):
         assert ds.is_supported(FakeLogits(), 64) is False
+
+
+def test_loader_reports_broken_extension(monkeypatch):
+    def raise_import_error(name):
+        raise ImportError("libascendcl.so: cannot open shared object file")
+
+    monkeypatch.setattr(ds.importlib, "import_module", raise_import_error)
+    with pytest.raises(ds.DeepSelectLoadError, match="failed to load"):
+        ds.load_deep_select()
+
+
+def test_is_supported_propagates_unexpected_runtime_errors():
+    with patch.object(ds, "get_stride_requirement", side_effect=RuntimeError("boom")):
+        with pytest.raises(RuntimeError, match="boom"):
+            ds.is_supported(FakeLogits(), 64)
+
+
+def test_sampler_branch_propagates_conflict(monkeypatch):
+    from vllm_ascend.worker.v2.sample import logprob
+
+    monkeypatch.setitem(sys.modules, "deep_select", SimpleNamespace())
+    with patch.object(ds, "is_sampler_topk_backend_deep_select", return_value=True):
+        with pytest.raises(ds.DeepSelectConflict, match="top-level"):
+            logprob._select_topk_indices(FakeLogits(), 64)
 
 
 def test_deep_select_topk_arguments():

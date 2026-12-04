@@ -21,25 +21,48 @@ _MAX_TOPK = 4096
 _MAX_VOCAB_SIZE = 2 * 1024 * 1024
 
 
+class DeepSelectError(RuntimeError):
+    """Base class for adapter-level DeepSelect failures."""
+
+
+class DeepSelectUnavailable(DeepSelectError):
+    """The bundled package cannot be used; the caller may fall back."""
+
+
+class DeepSelectConflict(DeepSelectError):
+    """Another DeepSelect build is already loaded; refuse to mix builds."""
+
+
+class DeepSelectLoadError(DeepSelectError):
+    """The bundled extension exists but failed to load."""
+
+
 @cache
 def load_deep_select():
     """Import the bundled extension once and keep import failures actionable."""
     if "deep_select" in sys.modules:
-        raise RuntimeError(
+        raise DeepSelectConflict(
             "A top-level `deep_select` package is already imported; refusing to "
             "mix two DeepSelect builds in one process. Remove the standalone "
             "installation and rebuild vllm-ascend."
         )
     try:
+        import torch_npu  # noqa: F401 -- load NPU shared libraries first
+
         return importlib.import_module(_BUNDLED_PACKAGE)
     except ModuleNotFoundError as exc:
-        if exc.name == _BUNDLED_PACKAGE or (exc.name or "").startswith(_BUNDLED_PACKAGE + "."):
-            raise RuntimeError(
-                "The bundled DeepSelect package was not built. Rebuild "
-                "vllm-ascend on Ascend 950 with COMPILE_CUSTOM_KERNELS=1 "
-                "(pip install -e . --no-build-isolation)."
-            ) from exc
-        raise
+        if exc.name is None or not _BUNDLED_PACKAGE.startswith(exc.name):
+            raise
+        raise DeepSelectUnavailable(
+            "The bundled DeepSelect package was not built. Rebuild "
+            "vllm-ascend on Ascend 950 with COMPILE_CUSTOM_KERNELS=1 "
+            "(pip install -e . --no-build-isolation)."
+        ) from exc
+    except ImportError as exc:
+        raise DeepSelectLoadError(
+            "The bundled DeepSelect extension failed to load. Check the "
+            "CANN/torch_npu environment and rebuild vllm-ascend on Ascend 950."
+        ) from exc
 
 
 @cache
@@ -74,7 +97,7 @@ def is_supported(logits: torch.Tensor, topk: int) -> bool:
         return False
     try:
         input_align, _ = get_stride_requirement()
-    except RuntimeError:
+    except DeepSelectUnavailable:
         return False
     return logits.stride(0) * logits.element_size() % input_align == 0
 

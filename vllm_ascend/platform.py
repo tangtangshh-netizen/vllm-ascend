@@ -20,6 +20,7 @@ from __future__ import annotations
 
 import math
 import os
+import sys
 from importlib import import_module, util
 from typing import TYPE_CHECKING, Any
 from uuid import uuid4
@@ -2449,6 +2450,19 @@ def _validate_sampler_topk_backend(vllm_config: VllmConfig) -> None:
 
     if not get_current_hardware_profile().supports(HardwareCapability.DEEP_SELECT):
         raise ValueError("additional_config.sampler_topk_backend='deep_select' is only supported on Ascend 950 (A5).")
+    for module_name in ("deep_select", "vllm._deepselect_C"):
+        if module_name in sys.modules:
+            raise ValueError(
+                f"{module_name} is already imported. Refusing to mix a standalone DeepSelect "
+                "build with the bundled one; remove the standalone installation or disable "
+                "additional_config.sampler_topk_backend='deep_select'."
+            )
+    if util.find_spec("deep_select") is not None:
+        logger.warning_once(
+            "A standalone `deep_select` installation was found. The sampler uses the "
+            "bundled DeepSelect build; importing the standalone package in this process "
+            "will be refused."
+        )
     if util.find_spec("vllm_ascend.third_party.deep_select") is None:
         raise ValueError(
             "additional_config.sampler_topk_backend='deep_select' requested, but the bundled "
