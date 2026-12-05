@@ -7,8 +7,23 @@ path; the loader refuses a top-level `deep_select` package so two independently
 built extensions cannot be mixed in one process.
 
 The runtime entry points are `vllm_ascend.ops.deep_select.is_supported()`,
-`deep_select_topk()` and `get_stride_requirement()`. No model or serving path
-selects DeepSelect automatically; callers opt in explicitly.
+`topk()` and `get_stride_requirement()`. `topk()` mirrors the supported subset
+of the upstream DeepSelect API: fp32/bf16 input, dtype-aware `indices_type`,
+`sorted`/`sorted_index`, `end`, output buffers and the OOB fill values. No
+model or serving path selects DeepSelect automatically; callers opt in
+explicitly.
+
+## API notes
+
+- fp32 input supports `indices_type` int32/int64 and `sorted=True`; bf16 input
+  supports only `indices_type=torch.int32`, and `sorted=True` is not supported.
+- `sorted=True` requires `return_value=True` and cannot be combined with
+  `sorted_index=True`.
+- `topk` must be in `[1, min(4096, vocab_size)]`.
+- `abort_when_nan_found=False` fills a NaN row with `0x3F3F3F3F` sentinel
+  indices; the default `True` aborts the kernel. Ties are not guaranteed to
+  match `torch.topk` ordering.
+- `return_value=False` returns `(None, indices)`.
 
 ## Build
 
@@ -37,7 +52,9 @@ python tools/deep_select/verify_install.py
 python tools/deep_select/check_kernel.py --dtype fp32 --dtype bf16
 ```
 
-`verify_install.py` checks the package path, the compiled extension and the
-public callables. `check_kernel.py` compares the Ascend kernels with
-`torch.topk` on synthetic data and reports the latency ratio; it must run on an
-Ascend 950 device.
+`verify_install.py` loads the package through
+`vllm_ascend.ops.deep_select.load_deep_select()`, checks the package path, the
+compiled extension and the public callables, and exercises
+`get_stride_requirement()`. `check_kernel.py` calls the public `topk()` wrapper
+and compares the Ascend kernels with `torch.topk` on synthetic data; it reports
+the latency ratio and must run on an Ascend 950 device.

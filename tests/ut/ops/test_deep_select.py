@@ -88,7 +88,8 @@ def test_loader_caches_bundled_package(monkeypatch):
         (FakeLogits(), 64, True),
         (FakeLogits(), 0, False),
         (FakeLogits(), 4097, False),
-        (FakeLogits(dtype=torch.bfloat16), 64, False),
+        (FakeLogits(shape=(2, 32)), 64, False),
+        (FakeLogits(dtype=torch.bfloat16), 64, True),
         (FakeLogits(shape=(2, 2 * 1024 * 1024)), 64, False),
         (FakeLogits(shape=(0, 129280)), 64, False),
         (FakeLogits(device_type="cpu"), 64, False),
@@ -99,6 +100,26 @@ def test_loader_caches_bundled_package(monkeypatch):
 def test_is_supported(logits, topk, expected):
     with patch.object(ds, "get_stride_requirement", return_value=(32, 32)):
         assert ds.is_supported(logits, topk) is expected
+
+
+def test_is_supported_rejects_bf16_int64():
+    with patch.object(ds, "get_stride_requirement", return_value=(32, 32)):
+        assert ds.is_supported(FakeLogits(dtype=torch.bfloat16), 64, indices_type=torch.int64) is False
+
+
+def test_is_supported_rejects_bf16_sorted():
+    with patch.object(ds, "get_stride_requirement", return_value=(32, 32)):
+        assert ds.is_supported(FakeLogits(dtype=torch.bfloat16), 64, sorted=True) is False
+
+
+def test_is_supported_rejects_sorted_and_sorted_index():
+    with patch.object(ds, "get_stride_requirement", return_value=(32, 32)):
+        assert ds.is_supported(FakeLogits(), 64, sorted=True, sorted_index=True) is False
+
+
+def test_is_supported_rejects_sorted_without_values():
+    with patch.object(ds, "get_stride_requirement", return_value=(32, 32)):
+        assert ds.is_supported(FakeLogits(), 64, sorted=True, return_value=False) is False
 
 
 def test_is_supported_falls_back_when_package_missing():
@@ -121,18 +142,111 @@ def test_is_supported_propagates_unexpected_runtime_errors():
             ds.is_supported(FakeLogits(), 64)
 
 
-def test_deep_select_topk_arguments():
+def test_topk_forwards_arguments():
+    values = torch.zeros((2, 64), dtype=torch.float32)
     indices = torch.zeros((2, 64), dtype=torch.int64)
-    backend = SimpleNamespace(topk=Mock(return_value=(None, indices)))
+    logits = FakeLogits()
+    end = torch.zeros(2, dtype=torch.int32)
+    output_idx = torch.zeros((2, 64), dtype=torch.int64)
+    output_idx_offset = torch.zeros(2, dtype=torch.int32)
+    backend = SimpleNamespace(
+        topk=Mock(return_value=(values, indices)),
+        get_stride_requirement=lambda: (32, 32),
+    )
     with patch.object(ds, "load_deep_select", return_value=backend):
-        assert ds.deep_select_topk(FakeLogits(), 64) is indices
+        result = ds.topk(
+            logits,
+            64,
+            sorted=True,
+            indices_type=torch.int64,
+            return_value=True,
+            abort_when_nan_found=False,
+            end=end,
+            output_idx=output_idx,
+            output_idx_offset=output_idx_offset,
+        )
+    assert result[0] is values
+    assert result[1] is indices
     backend.topk.assert_called_once()
     args, kwargs = backend.topk.call_args
+    assert args[0] is logits
     assert args[1] == 64
     assert kwargs == {
         "sorted": True,
-        "sorted_index": False,
+        "end": end,
         "indices_type": torch.int64,
+        "sorted_index": False,
+        "output_idx": output_idx,
+        "output_idx_offset": output_idx_offset,
+        "idx_oob_fill_value": 2147483647,
+        "value_oob_fill_value": float("-inf"),
         "return_value": True,
         "abort_when_nan_found": False,
     }
+
+
+@pytest.mark.parametrize(
+    "dtype,expected",
+    [
+        (torch.float32, torch.int64),
+        (torch.bfloat16, torch.int32),
+    ],
+)
+def test_topk_defaults_indices_type_by_dtype(dtype, expected):
+    indices = torch.zeros((2, 64), dtype=expected)
+    backend = SimpleNamespace(
+        topk=Mock(return_value=(None, indices)),
+        get_stride_requirement=lambda: (32, 32),
+    )
+    with patch.object(ds, "load_deep_select", return_value=backend):
+        _, result = ds.topk(FakeLogits(dtype=dtype), 64, return_value=False)
+    assert result is indices
+    kwargs = backend.topk.call_args.kwargs
+    assert kwargs["indices_type"] is expected
+    assert kwargs["return_value"] is False
+
+
+def test_topk_rejects_bf16_int64():
+    with pytest.raises(ValueError, match="int32"):
+        ds.topk(FakeLogits(dtype=torch.bfloat16), 64, indices_type=torch.int64)
+
+
+def test_topk_rejects_bf16_sorted():
+    with pytest.raises(ValueError, match="float32"):
+        ds.topk(FakeLogits(dtype=torch.bfloat16), 64, sorted=True)
+
+
+def test_topk_rejects_sorted_and_sorted_index():
+    with pytest.raises(ValueError, match="sorted_index"):
+        ds.topk(FakeLogits(), 64, sorted=True, sorted_index=True)
+
+
+def test_topk_rejects_sorted_without_values():
+    with pytest.raises(ValueError, match="return_value"):
+        ds.topk(FakeLogits(), 64, sorted=True, return_value=False)
+
+
+def test_topk_rejects_invalid_end():
+    with pytest.raises(ValueError, match="end must be int32"):
+        ds.topk(FakeLogits(), 64, end=torch.zeros(2, dtype=torch.int64))
+
+
+def test_topk_rejects_invalid_output_idx():
+    with pytest.raises(ValueError, match="output_idx must have dtype"):
+        ds.topk(FakeLogits(), 64, output_idx=torch.zeros((2, 64), dtype=torch.int32))
+
+
+def test_topk_rejects_topk_above_vocab():
+    with pytest.raises(ValueError, match="exceeds the vocabulary size"):
+        ds.topk(FakeLogits(shape=(2, 32)), 64)
+
+
+def test_topk_rejects_unsupported_input():
+    with pytest.raises(ValueError, match="expected an NPU tensor"):
+        ds.topk(FakeLogits(device_type="cpu"), 64)
+
+
+def test_topk_propagates_unavailable():
+    with patch.object(ds, "get_stride_requirement", side_effect=ds.DeepSelectUnavailable("not built")):
+        with pytest.raises(ds.DeepSelectUnavailable):
+            ds.topk(FakeLogits(), 64)

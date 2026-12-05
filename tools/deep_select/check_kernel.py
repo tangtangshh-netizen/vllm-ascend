@@ -9,7 +9,7 @@ from functools import partial
 import torch
 import torch_npu  # noqa: F401 -- registers the NPU device
 
-from vllm_ascend.third_party import deep_select
+from vllm_ascend.ops.deep_select import topk as deep_select_topk
 
 _FP32_TOPK = (16, 32, 64, 512)
 _BF16_TOPK = (512, 1024)
@@ -33,7 +33,7 @@ def _check_fp32(batch_sizes, vocab_size: int, topks, iters: int) -> None:
         for topk in topks:
             logits = torch.randn(batch, vocab_size, dtype=torch.float32, device="npu")
             reference = torch.topk(logits, topk, dim=-1, sorted=True)
-            values, indices = deep_select.topk(
+            values, indices = deep_select_topk(
                 logits,
                 topk,
                 sorted=True,
@@ -47,7 +47,7 @@ def _check_fp32(batch_sizes, vocab_size: int, topks, iters: int) -> None:
             )
             same_values = torch.equal(logits.gather(1, indices), reference.values)
             deep_select_call = partial(
-                deep_select.topk,
+                deep_select_topk,
                 logits,
                 topk,
                 sorted=True,
@@ -71,7 +71,7 @@ def _check_bf16(batch_sizes, vocab_size: int, topks, iters: int) -> None:
     for batch in batch_sizes:
         for topk in topks:
             logits = torch.randn(batch, vocab_size, dtype=torch.bfloat16, device="npu")
-            values, indices = deep_select.topk(
+            values, indices = deep_select_topk(
                 logits,
                 topk,
                 sorted_index=False,
@@ -89,7 +89,7 @@ def _check_bf16(batch_sizes, vocab_size: int, topks, iters: int) -> None:
             )
             gathered_ok = bool(torch.equal(values, selected))
             deep_select_call = partial(
-                deep_select.topk,
+                deep_select_topk,
                 logits,
                 topk,
                 sorted_index=False,
@@ -112,7 +112,7 @@ def _check_bf16(batch_sizes, vocab_size: int, topks, iters: int) -> None:
 def _check_non_finite(vocab_size: int, topk: int) -> None:
     logits = torch.randn(4, vocab_size, dtype=torch.float32, device="npu")
     logits[:, : vocab_size // 2] = float("-inf")
-    _, indices = deep_select.topk(
+    _, indices = deep_select_topk(
         logits,
         topk,
         sorted=True,
