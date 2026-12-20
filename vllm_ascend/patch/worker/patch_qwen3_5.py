@@ -36,7 +36,12 @@ except ImportError:
 
 from vllm_ascend.device.hardware_profile import HardwareCapability, get_current_hardware_profile
 from vllm_ascend.models.common.ops.sequence_parallel import sp_all_gather, sp_reduce_scatter
-from vllm_ascend.ops.gdn import AscendGatedDeltaNetAttention, initialize_packed_conv_weight
+from vllm_ascend.ops.gdn import (
+    AscendGatedDeltaNetAttention,
+    initialize_gdn_input_quant_fusion,
+    initialize_packed_conv_weight,
+)
+from vllm_ascend.ops.layernorm import gemma_weight_plus_one
 from vllm_ascend.utils import enable_dense_sp
 
 _GDN_PATCH_TARGET = _GDNBaseCls
@@ -63,8 +68,8 @@ class AscendQwen3NextAttention(Qwen3NextAttention):
 
             q, k, v, gate = torch.ops.vllm.triton_split_qkv_rmsnorm_mrope(
                 qkv=qkv,
-                q_weight=1.0 + self.q_norm.weight,
-                k_weight=1.0 + self.k_norm.weight,
+                q_weight=gemma_weight_plus_one(self.q_norm),
+                k_weight=gemma_weight_plus_one(self.k_norm),
                 cos_sin=cos_sin,
                 num_q_heads=self.num_heads,
                 num_kv_heads=self.num_kv_heads,
@@ -111,10 +116,11 @@ def _sequence_parallel_dense_mlp_forward(mlp: torch.nn.Module, hidden_states: to
     column-parallel / row-parallel GEMMs (``down_proj.reduce_results=False``
     leaves partial sums) and reduce-scatter back to the rank-local shard.
     """
+    from vllm_ascend.ops.swiglu_mx_quant import act_and_down_proj
+
     hidden_states = sp_all_gather(hidden_states)
     gate_up, _ = mlp.gate_up_proj(hidden_states)
-    hidden_states = mlp.act_fn(gate_up)
-    hidden_states, _ = mlp.down_proj(hidden_states)
+    hidden_states, _ = act_and_down_proj(mlp, gate_up)
     return sp_reduce_scatter(hidden_states)
 
 
@@ -302,6 +308,7 @@ else:
     def _gdn_init_with_packed_weight(self, *args, **kwargs):
         _GDN_ORIGINAL_INIT(self, *args, **kwargs)
         initialize_packed_conv_weight(self)
+        initialize_gdn_input_quant_fusion(self)
 
     _GDN_PATCH_TARGET.__init__ = _gdn_init_with_packed_weight
     _GDN_PATCH_TARGET.forward = AscendGatedDeltaNetAttention.forward

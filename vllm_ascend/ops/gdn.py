@@ -15,6 +15,7 @@
 # limitations under the License.
 #
 
+import os
 from functools import lru_cache, wraps
 
 import torch
@@ -44,6 +45,10 @@ from vllm_ascend.attention.utils import (
 from vllm_ascend.device.device_op import DeviceOperator
 from vllm_ascend.device.hardware_profile import HardwareCapability, get_current_hardware_profile
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.attention_fence import record_attention_compute_start
+from vllm_ascend.models.qwen3_5.specialized_decode.gdn.front_fused import (
+    gdn_fused_split_l2_enabled,
+    split_l2norm_decode_qkv,
+)
 from vllm_ascend.ops.gdn_attn_builder import AscendGDNFusedAttentionBackend
 from vllm_ascend.ops.triton.fla.chunk import chunk_gated_delta_rule
 from vllm_ascend.ops.triton.fla.fused_qkvzba_split_reshape import fused_qkvzba_split_reshape_cat
@@ -52,6 +57,76 @@ from vllm_ascend.ops.triton.mamba.causal_conv1d import extract_last_width
 from vllm_ascend.ops.triton.mamba.state_index import gather_ssm_states, scatter_ssm_states_
 
 _PACKED_CONV_WEIGHT_NAME = "ascend_conv1d_weight"
+
+
+def _gdn_fast_front_enabled() -> bool:
+    """PR-3A/3B toggle: GDN empty alloc + strided gating fast path."""
+    return os.environ.get("VLLM_ASCEND_GDN_FAST_FRONT", "0") == "1"
+
+
+def _gdn_share_input_quant_enabled() -> bool:
+    return os.environ.get("VLLM_ASCEND_GDN_SHARE_INPUT_QUANT", "0") == "1"
+
+
+def _gdn_mxfp8_linear_can_share_input(proj: nn.Module | None) -> bool:
+    if proj is None:
+        return False
+    if getattr(proj, "custom_op", None) is not None:
+        return False
+    try:
+        from vllm_ascend.quantization.methods.w8a8.w8a8_mxfp8 import (
+            AscendW8A8MXFP8DynamicLinearMethod,
+        )
+    except Exception:
+        return False
+    quant_method = getattr(proj, "quant_method", None)
+    scheme = getattr(quant_method, "quant_method", quant_method)
+    if type(scheme) is not AscendW8A8MXFP8DynamicLinearMethod:
+        return False
+    if getattr(scheme, "group_size", 32) != 32:
+        return False
+    if getattr(scheme, "dynamic_mx_quant_scale_alg", 0) != 0:
+        return False
+    prefix_padding, suffix_padding = vars(proj).get("mxfp8_tp_padding", (0, 0))
+    if prefix_padding or suffix_padding:
+        return False
+    return True
+
+
+_GDN_SHARE_INPUT_QUANT_LOGGED = False
+
+
+def initialize_gdn_input_quant_fusion(layer: nn.Module) -> None:
+    """Cache whether the two shared-input MXFP8 GDN projections can reuse one
+    dynamic_mx_quant activation quantization result."""
+    global _GDN_SHARE_INPUT_QUANT_LOGGED
+    if not _gdn_share_input_quant_enabled():
+        layer._gdn_share_input_quant = False
+        return
+    if hasattr(layer, "in_proj_qkv"):
+        layer._gdn_share_input_quant = False
+    else:
+        layer._gdn_share_input_quant = _gdn_mxfp8_linear_can_share_input(
+            getattr(layer, "in_proj_qkvz", None)
+        ) and _gdn_mxfp8_linear_can_share_input(getattr(layer, "in_proj_ba", None))
+    if not _GDN_SHARE_INPUT_QUANT_LOGGED:
+        qkvz = getattr(layer, "in_proj_qkvz", None)
+        ba = getattr(layer, "in_proj_ba", None)
+        def _scheme_name(proj):
+            qm = getattr(proj, "quant_method", None)
+            return type(getattr(qm, "quant_method", qm)).__name__
+        print(
+            "[GDN-SHARE-INPUT-QUANT] first GDN init "
+            f"shared={layer._gdn_share_input_quant} "
+            f"qkvz_custom_op={getattr(qkvz, 'custom_op', None) is not None} qkvz_scheme={_scheme_name(qkvz)} "
+            f"ba_custom_op={getattr(ba, 'custom_op', None) is not None} ba_scheme={_scheme_name(ba)}",
+            flush=True,
+        )
+        _GDN_SHARE_INPUT_QUANT_LOGGED = True
+
+
+if _gdn_fast_front_enabled():
+    print("[GDN-FAST-FRONT] enabled (PR-3A empty core_attn_out + PR-3B strided fast gating)", flush=True)
 
 
 @lru_cache(maxsize=1)
@@ -379,30 +454,47 @@ class AscendGatedDeltaNetAttention(GatedDeltaNetAttention):
         3. Output projection
         """
         num_tokens = hidden_states.size(0)
+        fast_front = _gdn_fast_front_enabled()
+        share_input_quant = getattr(self, "_gdn_share_input_quant", False)
+        prepared_input = None
+        if (
+            share_input_quant
+            and hidden_states.dim() == 2
+            and hidden_states.dtype == torch.bfloat16
+        ):
+            qx, sx = torch_npu.npu_dynamic_mx_quant(
+                hidden_states,
+                dst_type=torch.float8_e4m3fn,
+                scale_alg=0,
+            )
+            prepared_input = (qx, sx)
         if hasattr(self, "in_proj_qkv"):
             mixed_qkv, _ = self.in_proj_qkv(hidden_states)
             ba, _ = self.in_proj_ba(hidden_states)
             z, _ = self.in_proj_z(hidden_states)
             z = z.reshape(z.size(0), -1, self.head_v_dim)
             b, a = self._split_ba_for_tp(ba)
-            b = b.contiguous()
-            a = a.contiguous()
+            if not fast_front:
+                b = b.contiguous()
+                a = a.contiguous()
         else:
+            proj_input = prepared_input if prepared_input is not None else hidden_states
             if not self.gqa_interleaved_layout:
-                mixed_qkvz, _ = self.in_proj_qkvz(hidden_states)
+                mixed_qkvz, _ = self.in_proj_qkvz(proj_input)
                 num_tokens = mixed_qkvz.size(0)
                 qkv_size = (self.key_dim * 2 + self.value_dim) // self.tp_size
                 z_size = self.value_dim // self.tp_size
                 mixed_qkv, z = mixed_qkvz.split([qkv_size, z_size], dim=-1)
                 z = z.reshape(z.size(0), -1, self.head_v_dim)
-                ba, _ = self.in_proj_ba(hidden_states)
+                ba, _ = self.in_proj_ba(proj_input)
                 b, a = self._split_ba_for_tp(ba)
 
-                b = b.contiguous()
-                a = a.contiguous()
+                if not fast_front:
+                    b = b.contiguous()
+                    a = a.contiguous()
             else:
-                projected_states_qkvz, _ = self.in_proj_qkvz(hidden_states)
-                projected_states_ba, _ = self.in_proj_ba(hidden_states)
+                projected_states_qkvz, _ = self.in_proj_qkvz(proj_input)
+                projected_states_ba, _ = self.in_proj_ba(proj_input)
                 num_tokens = projected_states_qkvz.size(0)
 
                 mixed_qkv, z, b, a = fused_qkvzba_split_reshape_cat(
@@ -419,11 +511,20 @@ class AscendGatedDeltaNetAttention(GatedDeltaNetAttention):
         # ============================================================
         # Note: we should not use torch.empty here like other attention backends,
         # see discussions in https://github.com/vllm-project/vllm/pull/28182
-        core_attn_out = torch.zeros(
-            (num_tokens, self.num_v_heads // self.tp_size, self.head_v_dim),
-            dtype=hidden_states.dtype,
-            device=hidden_states.device,
-        )
+        # PR-3A: when VLLM_ASCEND_GDN_FAST_FRONT=1, use empty and rely on
+        # _forward_core to write all actual rows and zero only padding tail.
+        if fast_front:
+            core_attn_out = torch.empty(
+                (num_tokens, self.num_v_heads // self.tp_size, self.head_v_dim),
+                dtype=hidden_states.dtype,
+                device=hidden_states.device,
+            )
+        else:
+            core_attn_out = torch.zeros(
+                (num_tokens, self.num_v_heads // self.tp_size, self.head_v_dim),
+                dtype=hidden_states.dtype,
+                device=hidden_states.device,
+            )
 
         torch.ops.vllm.qwen_gdn_attention_core(
             mixed_qkv,
@@ -649,14 +750,31 @@ class AscendGatedDeltaNetAttention(GatedDeltaNetAttention):
         else:
             mixed_qkv_non_spec = None
 
+        fuse_split_l2 = (
+            gdn_fused_split_l2_enabled()
+            and self.head_k_dim == self.head_v_dim
+            and (self.head_k_dim & (self.head_k_dim - 1)) == 0
+            and self.tp_size == 1
+        )
+        spec_qk_norm_done = False
+        non_spec_decode_qk_norm_done = False
         if mixed_qkv_spec is not None:
-            query_spec, key_spec, value_spec = _rearrange_decode_qkv(
-                mixed_qkv_spec,
-                self.key_dim // self.tp_size,
-                self.value_dim // self.tp_size,
-                self.head_k_dim,
-                self.head_v_dim,
-            )
+            if fuse_split_l2:
+                query_spec, key_spec, value_spec = split_l2norm_decode_qkv(
+                    mixed_qkv_spec,
+                    self.num_k_heads // self.tp_size,
+                    self.num_v_heads // self.tp_size,
+                    self.head_k_dim,
+                )
+                spec_qk_norm_done = True
+            else:
+                query_spec, key_spec, value_spec = _rearrange_decode_qkv(
+                    mixed_qkv_spec,
+                    self.key_dim // self.tp_size,
+                    self.value_dim // self.tp_size,
+                    self.head_k_dim,
+                    self.head_v_dim,
+                )
         else:
             query_spec, key_spec, value_spec = None, None, None
         if attn_metadata.num_prefills > 0 and mixed_qkv_non_spec is not None and conv_head_num:
@@ -666,13 +784,22 @@ class AscendGatedDeltaNetAttention(GatedDeltaNetAttention):
                 self.num_v_heads // self.tp_size,
             )
         elif attn_metadata.num_prefills == 0 and mixed_qkv_non_spec is not None:
-            query_non_spec, key_non_spec, value_non_spec = _rearrange_decode_qkv(
-                mixed_qkv_non_spec,
-                self.key_dim // self.tp_size,
-                self.value_dim // self.tp_size,
-                self.head_k_dim,
-                self.head_v_dim,
-            )
+            if fuse_split_l2:
+                query_non_spec, key_non_spec, value_non_spec = split_l2norm_decode_qkv(
+                    mixed_qkv_non_spec,
+                    self.num_k_heads // self.tp_size,
+                    self.num_v_heads // self.tp_size,
+                    self.head_k_dim,
+                )
+                non_spec_decode_qk_norm_done = True
+            else:
+                query_non_spec, key_non_spec, value_non_spec = _rearrange_decode_qkv(
+                    mixed_qkv_non_spec,
+                    self.key_dim // self.tp_size,
+                    self.value_dim // self.tp_size,
+                    self.head_k_dim,
+                    self.head_v_dim,
+                )
         else:
             query_non_spec, key_non_spec, value_non_spec = self.rearrange_mixed_qkv(mixed_qkv_non_spec)
 
@@ -703,8 +830,9 @@ class AscendGatedDeltaNetAttention(GatedDeltaNetAttention):
         # 2.1: Process the multi-query part
         if spec_sequence_masks is not None:
             actual_seq_lengths = attn_metadata.spec_decode_metadata.actual_seq_lengths
-            query_spec = l2norm_fwd(query_spec)
-            key_spec = l2norm_fwd(key_spec)
+            if not spec_qk_norm_done:
+                query_spec = l2norm_fwd(query_spec)
+                key_spec = l2norm_fwd(key_spec)
             core_attn_out_spec = recurrent_gated_delta_rule(
                 query_spec.squeeze(0),
                 key_spec.squeeze(0),
@@ -861,8 +989,9 @@ class AscendGatedDeltaNetAttention(GatedDeltaNetAttention):
                 )
         elif attn_metadata.num_decodes > 0:
             actual_seq_lengths = attn_metadata.non_spec_decode_metadata.actual_seq_lengths
-            query_non_spec = l2norm_fwd(query_non_spec)
-            key_non_spec = l2norm_fwd(key_non_spec)
+            if not non_spec_decode_qk_norm_done:
+                query_non_spec = l2norm_fwd(query_non_spec)
+                key_non_spec = l2norm_fwd(key_non_spec)
             core_attn_out_non_spec = recurrent_gated_delta_rule(
                 query_non_spec.squeeze(0),
                 key_non_spec.squeeze(0),
@@ -894,4 +1023,8 @@ class AscendGatedDeltaNetAttention(GatedDeltaNetAttention):
             core_attn_out[:num_actual_tokens] = core_attn_out_spec.squeeze(0)
         else:
             core_attn_out[:num_actual_tokens] = core_attn_out_non_spec.squeeze(0)
+        # PR-3A safety: core_attn_out may be torch.empty; zero any padded tail
+        # rows (no-op when num_actual_tokens == num_tokens, e.g. decode M=1..6).
+        if _gdn_fast_front_enabled() and num_actual_tokens < core_attn_out.shape[0]:
+            core_attn_out[num_actual_tokens:].zero_()
         maybe_save_kv_layer_to_connector("", [])
