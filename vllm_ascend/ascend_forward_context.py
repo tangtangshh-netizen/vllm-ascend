@@ -179,6 +179,17 @@ def set_ascend_forward_context(
         # TODO: remove it when fia merge in fiav2
         forward_context.sinks = has_sinks
 
+        # C8-MXFP cascade attention state for FULL graph selection in V1:
+        # ACLGraphWrapper keeps separate graph entries for normal and cascade
+        # steps and selects them from this flag.
+        c8_cascade_active = False
+        if isinstance(attn_metadata, dict):
+            for _md in attn_metadata.values():
+                if getattr(_md, "use_cascade", False):
+                    c8_cascade_active = True
+                    break
+        forward_context.c8_cascade_active = c8_cascade_active
+
         # TODO: remove it when torch_npu.npu_mm_reduce_scatter_base supports tp_size >= 16.
         mmrs_fusion = tp_world_size <= 8
 

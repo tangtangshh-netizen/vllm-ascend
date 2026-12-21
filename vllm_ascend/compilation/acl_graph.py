@@ -12,6 +12,7 @@ from unittest.mock import patch
 import torch
 import torch_npu
 import vllm.envs as envs
+from vllm.compilation import monitor as _compilation_monitor
 from vllm.compilation.counter import compilation_counter
 from vllm.compilation.cuda_graph import CUDAGraphOptions
 from vllm.compilation.monitor import validate_cudagraph_capturing_enabled
@@ -121,7 +122,7 @@ class ACLGraphWrapper:
         self.aclgraph_options = cudagraph_options
         # the entries for different batch descriptors that we need to capture
         # aclgraphs for.
-        self.concrete_aclgraph_entries: dict[BatchDescriptor, ACLGraphEntry] = {}
+        self.concrete_aclgraph_entries: dict = {}
         self.enable_enpu = enable_enpu
         self.use_eagle = use_eagle
         self.update_stream = update_stream
@@ -167,11 +168,39 @@ class ACLGraphWrapper:
             # runtime modes.
             return self.runnable(*args, **kwargs)
 
-        if batch_descriptor not in self.concrete_aclgraph_entries:
+        cascade_requested = bool(getattr(forward_context, "c8_cascade_active", False))
+        entry_key = batch_descriptor
+        if cascade_requested:
+            # Cascade steps use a separately captured FULL graph with the
+            # same batch shape but a fixed cascade kernel structure.
+            cascade_key = (batch_descriptor, True)
+            if cascade_key in self.concrete_aclgraph_entries:
+                entry_key = cascade_key
+                if not getattr(self, "_c8_cascade_replay_logged", False):
+                    self._c8_cascade_replay_logged = True
+                    logger.info(
+                        "C8 cascade attention: replaying cascade FULL graph for %s",
+                        batch_descriptor,
+                    )
+            elif getattr(_compilation_monitor, "cudagraph_capturing_enabled", False):
+                entry_key = cascade_key
+            else:
+                # A cascade graph was not captured for this shape. Replaying
+                # the normal FULL graph (single full-attention QFA over the
+                # runtime-updated persistent buffers) is correct; never enter
+                # lazy graph capture from the inference path.
+                if not getattr(self, "_c8_cascade_fallback_warned", False):
+                    self._c8_cascade_fallback_warned = True
+                    logger.warning(
+                        "C8 cascade graph for %s was not captured; falling back to the normal FULL graph.",
+                        batch_descriptor,
+                    )
+                entry_key = batch_descriptor
+        if entry_key not in self.concrete_aclgraph_entries:
             # create a new entry for this batch descriptor
-            self.concrete_aclgraph_entries[batch_descriptor] = ACLGraphEntry(batch_descriptor=batch_descriptor)
+            self.concrete_aclgraph_entries[entry_key] = ACLGraphEntry(batch_descriptor=batch_descriptor)
 
-        entry = self.concrete_aclgraph_entries[batch_descriptor]
+        entry = self.concrete_aclgraph_entries[entry_key]
 
         if entry.aclgraph is None:
             if self.aclgraph_options.debug_log_enable:

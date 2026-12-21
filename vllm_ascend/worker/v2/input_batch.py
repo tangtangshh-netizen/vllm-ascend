@@ -82,6 +82,9 @@ class AscendInputBatch(InputBatch):
     attn_state: AscendAttentionState | None = None
     is_dummy: bool = False
     is_cpp_profile: bool = False
+    # Scheduler-reported shared prefix blocks per KV cache group. Used by
+    # backends with cascade-attention support (currently C8-MXFP).
+    common_prefix_blocks: list[int] | None = None
 
     @staticmethod
     def _prepare_cpp_profile_dummy(

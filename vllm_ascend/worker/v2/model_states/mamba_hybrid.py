@@ -353,5 +353,11 @@ class AscendMambaHybridModelState(MambaHybridModelState, AscendModelState):
             attn_state=input_batch.attn_state,
             model_specific_attn_metadata=model_specific_metadata,
             for_cudagraph_capture=for_capture,
+            num_common_prefix_blocks=getattr(input_batch, "common_prefix_blocks", None),
+            num_computed_tokens_cpu=(
+                torch.from_numpy(input_batch.num_computed_tokens_np[: input_batch.num_reqs])
+                if getattr(input_batch, "common_prefix_blocks", None) is not None
+                else None
+            ),
         )
         return self.attn_metadata

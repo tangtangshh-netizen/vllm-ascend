@@ -1029,6 +1029,9 @@ class NPUModelRunner(GPUModelRunner):
             # extra attributes for ascend npus.
             seq_lens_np=self.input_buffers.seq_lens_np,
             attn_state=attn_state,
+            common_prefix_blocks=list(scheduler_output.num_common_prefix_blocks)
+            if getattr(scheduler_output, "num_common_prefix_blocks", None)
+            else None,
         )
         # vLLM main (#53867) changed maybe_partition_pcp_batch to take the
         # whole batch descriptor instead of padded_num_tokens.

@@ -123,6 +123,8 @@ from vllm.v1.worker.utils import (
 from vllm_ascend.ascend_config import get_ascend_config
 from vllm_ascend.attention.attention_c8_mxfp import (
     AscendC8MXFPAttentionBackendImpl,
+    c8_cascade_attn_enabled,
+    c8_cascade_capture_context,
     fill_mxfp_v_scale_cache,
     mxfp_cache_spec,
     mxfp_cache_views_for_spec,
@@ -385,10 +387,18 @@ class NPUModelRunner(GPUModelRunner):
 
         with _torch_cuda_wrapper():
             super().__init__(vllm_config, device)
+        if c8_cascade_attn_enabled():
+            # The async-spec-decode config validation can set
+            # disable_cascade_attn=True before Ascend's platform fix resets it;
+            # make the opt-in C8 cascade switch authoritative on V1 too.
+            self.cascade_attn_enabled = bool(
+                getattr(vllm_config.cache_config, "enable_prefix_caching", False)
+            )
         self.lookback_token_ids: CpuGpuBuffer | None = None
 
         self.device_metadata_executor: DeviceMetadataExecutor | None = None
         self.device_metadata_providers: dict[int, DeviceMetadataTaskProvider] | None = None
+        self._c8_cascade_graphs_captured = False
         self.pin_memory = PIN_MEMORY
 
         set_offloader(create_offloader(self.offload_config))
@@ -3325,6 +3335,33 @@ class NPUModelRunner(GPUModelRunner):
             num_tokens, intermediate_tensors, sync_self
         )
 
+    def _c8_cascade_capture_supported(self) -> bool:
+        if not c8_cascade_attn_enabled():
+            return False
+        if not getattr(self.vllm_config.cache_config, "enable_prefix_caching", False):
+            return False
+        # Device-metadata execution builds an extra in-graph metadata variant;
+        # cascade capture is intentionally skipped in that mode (see _dummy_run).
+        if getattr(self, "device_metadata_executor", None) is not None:
+            return False
+        for cache_groups in getattr(self, "attn_groups", ()):
+            for group in cache_groups:
+                try:
+                    builder = group.get_metadata_builder(0)
+                except Exception:
+                    continue
+                if getattr(builder, "supports_cascade_full_graph", False):
+                    return True
+        return False
+
+    def _c8_cascade_full_graph_supported(self) -> bool:
+        # Only allow FULL cascade dispatch after at least one cascade FULL graph
+        # was captured. Otherwise fall back to eager/piecewise cascade through
+        # the normal upstream dispatch path.
+        return self._c8_cascade_capture_supported() and bool(
+            getattr(self, "_c8_cascade_graphs_captured", False)
+        )
+
     def _determine_batch_execution_and_padding(
         self,
         num_tokens: int,
@@ -3390,7 +3427,13 @@ class NPUModelRunner(GPUModelRunner):
                 num_active_loras=num_active_loras,
             )
 
-        cudagraph_mode, batch_descriptor = dispatch_cudagraph(num_tokens_padded, use_cascade_attn or has_encoder_output)
+        # C8 cascade FULL graphs are pre-captured alongside normal graphs
+        # (see _dummy_run and ACLGraphWrapper); do not force eager for them.
+        cascade_full_graph_ok = use_cascade_attn and self._c8_cascade_full_graph_supported()
+        cudagraph_mode, batch_descriptor = dispatch_cudagraph(
+            num_tokens_padded,
+            (use_cascade_attn and not cascade_full_graph_ok) or has_encoder_output,
+        )
         num_tokens_padded = batch_descriptor.num_tokens
         if enable_sp(self.vllm_config):
             assert batch_descriptor.num_tokens % self.vllm_config.parallel_config.tensor_parallel_size == 0, (
@@ -4037,6 +4080,7 @@ class NPUModelRunner(GPUModelRunner):
         # vllm-ascend does not support ubatch now
         ubatch_slices, ubatch_slices_padded = None, None
         attn_metadata: PerLayerAttnMetadata | None = None
+        cascade_attn_metadata: PerLayerAttnMetadata | None = None
         # _dummy_run shares pinned CPU buffers (seq_lens, query_start_loc,
         # gdn_query_start_loc, etc.) with execute_model. It must participate in
         # the same event protocol so that back-to-back dummy/real steps don't
@@ -4178,6 +4222,42 @@ class NPUModelRunner(GPUModelRunner):
                     batch_descriptor=batch_desc,
                     skip_gdn_state_update=skip_gdn_state_update,
                 )
+                if (
+                    is_graph_capturing
+                    and cudagraph_runtime_mode == CUDAGraphMode.FULL
+                    and self._c8_cascade_capture_supported()
+                ):
+                    # Build a second metadata variant whose C8 attention uses
+                    # the cascade graph structure (prefix_len=0 fallback at
+                    # capture). The second model forward below captures a
+                    # separate FULL graph keyed by cascade_active in
+                    # ACLGraphWrapper.
+                    with c8_cascade_capture_context():
+                        cascade_attn_metadata, _ = self._build_attention_metadata(
+                            num_tokens=num_tokens_unpadded,
+                            num_tokens_padded=num_tokens_padded,
+                            num_reqs=num_reqs,
+                            num_reqs_padded=num_reqs_padded,
+                            max_query_len=max_query_len,
+                            ubatch_slices=ubatch_slices_padded if pad_attn else ubatch_slices,
+                            for_cudagraph_capture=is_graph_capturing,
+                            offload_dummy=True,
+                            num_scheduled_tokens_np=num_scheduled_tokens,
+                            dcp_dummy_metadata=dcp_dummy_metadata,
+                            cudagraph_runtime_mode=cudagraph_runtime_mode,
+                            batch_descriptor=batch_desc,
+                            skip_gdn_state_update=skip_gdn_state_update,
+                        )
+                    if not (
+                        isinstance(cascade_attn_metadata, dict)
+                        and any(
+                            getattr(md, "use_cascade", False)
+                            for md in cascade_attn_metadata.values()
+                        )
+                    ):
+                        cascade_attn_metadata = None
+                    else:
+                        self._c8_cascade_graphs_captured = True
         with self.maybe_dummy_run_with_lora(
             self.lora_config,
             num_scheduled_tokens,
@@ -4270,6 +4350,24 @@ class NPUModelRunner(GPUModelRunner):
                 outputs = self._model_forward(
                     num_tokens_padded, input_ids, positions, intermediate_tensors, inputs_embeds
                 )
+            if cascade_attn_metadata is not None:
+                with set_ascend_forward_context(
+                    cascade_attn_metadata,
+                    self.vllm_config,
+                    num_tokens=num_tokens_padded,
+                    num_tokens_across_dp=num_tokens_across_dp,
+                    in_profile_run=is_profile,
+                    num_actual_tokens=num_tokens_padded,
+                    aclgraph_runtime_mode=cudagraph_runtime_mode,
+                    batch_descriptor=batch_desc,
+                    model_instance=self.model,
+                    device_metadata_executor=None,
+                    has_sinks=self._has_sinks,
+                    eplb_heat_collection_status=self.eplb_heat_collection_status if self.dynamic_eplb else False,
+                ):
+                    outputs = self._model_forward(
+                        num_tokens_padded, input_ids, positions, intermediate_tensors, inputs_embeds
+                    )
             if active_device_metadata_executor is not None and active_device_metadata_executor.submission_in_flight:
                 active_device_metadata_executor.release()
             self.kvpp.complete_forward()

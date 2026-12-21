@@ -231,6 +231,16 @@ class AscendMetadata:
     # the metadata op executes inside the captured region.
     qfa_metadata_cache: dict = field(default_factory=dict)
     pcp_local_num_input_tokens: int | None = None
+    # C8-MXFP cascade attention state. ``use_cascade`` is set by the C8
+    # metadata builder when the active step splits attention into a shared
+    # prefix pass and a per-request suffix pass. ``c8_cascade_prefix_len`` is
+    # a persistent device scalar refreshed in place by the builder every step
+    # so captured FULL graphs re-read the current shared-prefix length without
+    # host synchronization. The metadata builder also provides the constant
+    # ``[0, num_tokens]`` prefix cu_seqlens tensor for the captured step.
+    use_cascade: bool = False
+    c8_cascade_prefix_len: torch.Tensor | None = None
+    c8_cascade_prefix_cu_seqlens: torch.Tensor | None = None
 
 
 class AscendAttentionMetadataBuilder(AttentionMetadataBuilder[AscendMetadata]):

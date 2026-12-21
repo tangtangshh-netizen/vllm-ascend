@@ -317,6 +317,12 @@ class AscendModelState(DefaultModelState):
             req_topk_buffer_active=pool_active.cpu[:num_reqs] if pool_active is not None else None,
             copy_sfa_restore_tails=restore_copy_sfa_tails,
             draft_layer_names=getattr(self, "_offload_draft_layer_names", None),
+            num_common_prefix_blocks=getattr(input_batch, "common_prefix_blocks", None),
+            num_computed_tokens_cpu=(
+                torch.from_numpy(input_batch.num_computed_tokens_np[: input_batch.num_reqs])
+                if getattr(input_batch, "common_prefix_blocks", None) is not None
+                else None
+            ),
         )
         if restore_copy_sfa_tails:
             manager = get_sparse_kv_offload_manager()
