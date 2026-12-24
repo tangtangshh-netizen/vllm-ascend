@@ -90,6 +90,13 @@ env_variables: dict[str, Callable[[], Any]] = {
     # Control the aclrtMemcpyBatchAsync compile path for KV cache offloading.
     # "1": force enable, "0": force disable, None: auto-detect from CANN headers.
     "VLLM_ASCEND_ENABLE_BATCH_MEMCPY": lambda: os.getenv("VLLM_ASCEND_ENABLE_BATCH_MEMCPY", None),
+    # Share one MXFP8 input quantization across GDN input projections and allow
+    # fused AddRmsNormDynamicMxQuant before GDN layers when supported.
+    "VLLM_ASCEND_GDN_SHARE_INPUT_QUANT": lambda: _bool_env("VLLM_ASCEND_GDN_SHARE_INPUT_QUANT", False),
+    # Hoist GDN causal_conv1d cache_indices normalization into static 1D metadata buffers.
+    "VLLM_ASCEND_GDN_CACHE_INDICES_HOIST": lambda: _bool_env("VLLM_ASCEND_GDN_CACHE_INDICES_HOIST", False),
+    # Use 1D contiguous-DMA 3D Triton kernel for GDN gated RMSNorm with strided z.
+    "VLLM_ASCEND_GDN_STRIDED_Z_NORM": lambda: _bool_env("VLLM_ASCEND_GDN_STRIDED_Z_NORM", False),
 }
 
 # end-env-vars-definition

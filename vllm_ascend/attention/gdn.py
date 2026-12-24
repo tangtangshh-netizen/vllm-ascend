@@ -31,6 +31,8 @@ from vllm.compilation.breakable_cudagraph import eager_break_during_capture
 from vllm.distributed import get_pcp_group
 from vllm.distributed.parallel_state import GroupCoordinator
 from vllm.forward_context import get_forward_context
+from vllm.model_executor.layers.fusion.quant_activation import QuantizedActivation
+from vllm.model_executor.layers.quantization.utils.quant_utils import kMxfp8Dynamic
 from vllm.model_executor.layers.mamba.gdn.base import GatedDeltaNetAttention
 from vllm.model_executor.layers.mamba.mamba_utils import MambaStateShapeCalculator
 from vllm.model_executor.utils import replace_parameter
@@ -42,6 +44,7 @@ from vllm.v1.attention.backend import AttentionBackend, AttentionMetadata  # typ
 from vllm.v1.attention.backends.gdn_attn import GDNAttentionMetadata
 from vllm.v1.attention.backends.utils import PAD_SLOT_ID
 
+import vllm_ascend.envs as envs
 from vllm_ascend.attention.gdn_attn_builder import AscendGDNFusedAttentionBackend, AscendGDNPCPBackend
 from vllm_ascend.attention.gdn_recoverssm_metadata import AscendGDNRecoverSSMAttentionBackend
 from vllm_ascend.attention.utils import (
@@ -265,7 +268,7 @@ def shard_gdn_heads_over_pcp(
 def _normalize_causal_cache_indices(cache_indices: torch.Tensor) -> torch.Tensor:
     """Normalize 1D or 2D GDN cache indices to one index per request."""
     if cache_indices.dim() == 1:
-        return cache_indices.contiguous()
+        return cache_indices if cache_indices.is_contiguous() else cache_indices.contiguous()
     if cache_indices.dim() == 2:
         return cache_indices[:, 0].contiguous()
     raise ValueError(f"GDN causal cache_indices must be 1D or 2D, got shape={tuple(cache_indices.shape)}")
@@ -405,6 +408,66 @@ def _rearrange_decode_qkv(
         key.contiguous().view(1, num_tokens, key_dim // head_k_dim, head_k_dim),
         value.contiguous().view(1, num_tokens, value_dim // head_v_dim, head_v_dim),
     )
+
+
+def _gdn_input_projections(layer: nn.Module) -> tuple[nn.Module, ...]:
+    projs: tuple[nn.Module | None, ...]
+    if hasattr(layer, "in_proj_qkv"):
+        projs = (
+            getattr(layer, "in_proj_qkv", None),
+            getattr(layer, "in_proj_ba", None),
+            getattr(layer, "in_proj_z", None),
+        )
+    else:
+        projs = (
+            getattr(layer, "in_proj_qkvz", None),
+            getattr(layer, "in_proj_ba", None),
+        )
+    if any(p is None for p in projs):
+        return ()
+    return tuple(p for p in projs if p is not None)
+
+
+def _gdn_mxfp8_shared_input_scale_alg(layer: nn.Module) -> int | None:
+    """Return shared MXFP8 scale_alg if all GDN input projections accept shared kMxfp8Dynamic input."""
+    if not hasattr(torch_npu, "npu_dynamic_mx_quant"):
+        return None
+    out_proj = getattr(layer, "out_proj", None)
+    if out_proj is not None and getattr(out_proj, "pcp_group", None) is not None:
+        return None
+    projs = _gdn_input_projections(layer)
+    if len(projs) < 2:
+        return None
+    shared_scale_alg: int | None = None
+    for proj in projs:
+        if getattr(proj, "custom_op", None) is not None:
+            return None
+        if getattr(proj, "requires_unquantized_input", False):
+            return None
+        if any(getattr(proj, "mxfp8_tp_padding", (0, 0))):
+            return None
+        scheme = getattr(getattr(proj, "quant_method", None), "quant_method", None)
+        if scheme is None:
+            return None
+        key_attr = getattr(scheme, "input_quant_key", None)
+        key = key_attr() if callable(key_attr) else key_attr
+        if key != kMxfp8Dynamic:
+            return None
+        if getattr(scheme, "group_size", None) != 32:
+            return None
+        scale_alg = getattr(scheme, "dynamic_mx_quant_scale_alg", None)
+        if not isinstance(scale_alg, int):
+            return None
+        if shared_scale_alg is None:
+            shared_scale_alg = scale_alg
+        elif shared_scale_alg != scale_alg:
+            return None
+    return shared_scale_alg
+
+
+def gdn_supports_shared_mxfp8_input(layer: nn.Module) -> bool:
+    """Report whether a GDN layer can consume a shared MXFP8 QuantizedActivation across its input projections."""
+    return _gdn_mxfp8_shared_input_scale_alg(layer) is not None
 
 
 class AscendGatedDeltaNetAttention(GatedDeltaNetAttention):
@@ -574,7 +637,7 @@ class AscendGatedDeltaNetAttention(GatedDeltaNetAttention):
 
     def forward(
         self,
-        hidden_states: torch.Tensor,
+        hidden_states: torch.Tensor | QuantizedActivation,
         output: torch.Tensor = None,
     ):
         """
@@ -594,8 +657,40 @@ class AscendGatedDeltaNetAttention(GatedDeltaNetAttention):
             and self.out_proj.can_reduce_scatter_rows(metadata.pcp_scatter_idx.numel())
         )
         if pcp_group is not None:
+            assert isinstance(hidden_states, torch.Tensor)
             hidden_states = torch.ops.vllm.pcp_gather_tokens(hidden_states, pcp_group.world_size, self.prefix)
-        num_tokens = hidden_states.size(0)
+        if isinstance(hidden_states, QuantizedActivation):
+            num_tokens = hidden_states.orig_shape[0]
+            hidden_dtype = hidden_states.orig_dtype
+            hidden_device = hidden_states.data.device
+        else:
+            num_tokens = hidden_states.size(0)
+            hidden_dtype = hidden_states.dtype
+            hidden_device = hidden_states.device
+            if (
+                pcp_group is None
+                and envs.VLLM_ASCEND_GDN_SHARE_INPUT_QUANT
+                and hidden_states.ndim == 2
+                and hidden_states.dtype == torch.bfloat16
+                and hidden_states.shape[-1] % 32 == 0
+            ):
+                scale_alg = _gdn_mxfp8_shared_input_scale_alg(self)
+                if scale_alg is not None:
+                    quantized_x, pertoken_scale = torch_npu.npu_dynamic_mx_quant(
+                        hidden_states,
+                        axis=-1,
+                        round_mode="rint",
+                        dst_type=torch.float8_e4m3fn,
+                        block_size=32,
+                        scale_alg=scale_alg,
+                    )
+                    hidden_states = QuantizedActivation(
+                        data=quantized_x,
+                        scale=pertoken_scale,
+                        orig_dtype=hidden_dtype,
+                        orig_shape=hidden_states.shape,
+                        quant_key=kMxfp8Dynamic,
+                    )
         core_attn_out = None
         input_is_scatter_ordered = False
         packed_qkvz = None
@@ -619,7 +714,12 @@ class AscendGatedDeltaNetAttention(GatedDeltaNetAttention):
                     main_stream = torch.npu.current_stream()
                     ba_stream = _gdn_ba_stream()
                     hidden_ready = main_stream.record_event()
-                    hidden_states.record_stream(ba_stream)
+                    if isinstance(hidden_states, QuantizedActivation):
+                        hidden_states.data.record_stream(ba_stream)
+                        if hidden_states.scale is not None:
+                            hidden_states.scale.record_stream(ba_stream)
+                    else:
+                        hidden_states.record_stream(ba_stream)
                     with npu_stream_switch(ba_stream):
                         ba_stream.wait_event(hidden_ready)
                         packed_ba, _ = self.in_proj_ba(hidden_states)
@@ -638,7 +738,7 @@ class AscendGatedDeltaNetAttention(GatedDeltaNetAttention):
                 # A single token already provides contiguous QKV/B/A views.
                 if (
                     num_tokens > 1
-                    and mixed_qkvz.dtype == hidden_states.dtype
+                    and mixed_qkvz.dtype == hidden_dtype
                     and supports_gdn_prepare(mixed_qkvz, ba, qkv_size, local_v_heads, self.head_v_dim)
                 ):
                     mixed_qkv, z, b, a, core_attn_out = fla_fused_gdn_prepare(
@@ -674,8 +774,8 @@ class AscendGatedDeltaNetAttention(GatedDeltaNetAttention):
             # deterministic without a separate zero-fill launch.
             core_attn_out = torch.empty(
                 (num_tokens, self.num_v_heads // self.tp_size, self.head_v_dim),
-                dtype=hidden_states.dtype,
-                device=hidden_states.device,
+                dtype=hidden_dtype,
+                device=hidden_device,
             )
             if use_combined_scatter:
                 assert metadata is not None
@@ -685,8 +785,8 @@ class AscendGatedDeltaNetAttention(GatedDeltaNetAttention):
                         self.num_v_heads // self.tp_size,
                         self.head_v_dim,
                     ),
-                    dtype=hidden_states.dtype,
-                    device=hidden_states.device,
+                    dtype=hidden_dtype,
+                    device=hidden_device,
                 )
                 torch.ops.vllm.qwen_gdn_packed_attention_core_norm_scatter_with_output(
                     packed_qkvz,
@@ -712,8 +812,8 @@ class AscendGatedDeltaNetAttention(GatedDeltaNetAttention):
             if core_attn_out is None:
                 core_attn_out = torch.zeros(
                     (num_tokens, self.num_v_heads // self.tp_size, self.head_v_dim),
-                    dtype=hidden_states.dtype,
-                    device=hidden_states.device,
+                    dtype=hidden_dtype,
+                    device=hidden_device,
                 )
             torch.ops.vllm.qwen_gdn_attention_core_norm_with_output(
                 mixed_qkv,

@@ -37,7 +37,12 @@ except ImportError:
     IntermediateTensors = None
 from vllm.model_executor.models.qwen3_next import Qwen3NextForCausalLM
 
-from vllm_ascend.attention.gdn import AscendGatedDeltaNetAttention, initialize_packed_conv_weight
+import vllm_ascend.envs as envs
+from vllm_ascend.attention.gdn import (
+    AscendGatedDeltaNetAttention,
+    gdn_supports_shared_mxfp8_input,
+    initialize_packed_conv_weight,
+)
 from vllm_ascend.device.hardware_profile import HardwareCapability, get_current_hardware_profile
 from vllm_ascend.models.common.ops.fused_norm_quant import maybe_fused_add_norm_quant
 from vllm_ascend.models.common.ops.sequence_parallel import sp_all_gather, sp_reduce_scatter
@@ -235,7 +240,12 @@ class AscendQwen3_5DecoderLayer(Qwen3_5DecoderLayer):
             residual = hidden_states
             hidden_states = self.input_layernorm(hidden_states)
         else:
-            if use_sp or is_gdn:
+            can_fuse_gdn_norm_quant = (
+                is_gdn
+                and envs.VLLM_ASCEND_GDN_SHARE_INPUT_QUANT
+                and gdn_supports_shared_mxfp8_input(self.linear_attn)
+            )
+            if use_sp or (is_gdn and not can_fuse_gdn_norm_quant):
                 hidden_states, residual = self.input_layernorm(hidden_states, residual)
             else:
                 hidden_states, residual = maybe_fused_add_norm_quant(

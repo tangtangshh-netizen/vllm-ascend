@@ -25,7 +25,8 @@ from vllm_ascend.device.hardware_profile import (
     HardwareCapability,
     get_current_hardware_profile,
 )
-from vllm_ascend.ops.triton.layernorm_gated import layer_norm_fwd_npu
+import vllm_ascend.envs as envs
+from vllm_ascend.ops.triton.layernorm_gated import layer_norm_fwd_3d_npu, layer_norm_fwd_npu
 from vllm_ascend.utils import enable_custom_op, vllm_version_is
 
 # Scanning quant_description is O(number of quantized tensors) and every
@@ -242,6 +243,38 @@ class AscendRMSNormGated(RMSNormGated):
 
     def forward_oot(self, x, z=None, out=None):
         """If z is not None, we do norm(x) * silu(z) if norm_before_gate, else norm(x * silu(z))"""
+        if (
+            envs.VLLM_ASCEND_GDN_STRIDED_Z_NORM
+            and x.ndim == 3
+            and x.stride(-1) == 1
+            and (self.group_size is None or self.group_size == x.shape[-1])
+            and (z is None or (z.ndim == 3 and z.shape == x.shape and z.stride(-1) == 1))
+            and self.activation in ("swish", "silu", "sigmoid")
+        ):
+            if out is not None:
+                res, _, _ = layer_norm_fwd_3d_npu(
+                    x,
+                    self.weight,
+                    self.bias,
+                    self.eps,
+                    z=z,
+                    out=out,
+                    group_size=self.group_size,
+                    norm_before_gate=self.norm_before_gate,
+                    is_rms_norm=True,
+                    activation=self.activation,
+                    store_rstd=False,
+                )
+                return res
+            return torch.ops.vllm.triton_layer_norm_gated_3d(
+                x,
+                self.weight,
+                self.bias,
+                z,
+                self.eps,
+                self.norm_before_gate,
+                self.activation,
+            )
         return LayerNormFn.apply(
             x,
             self.weight,
