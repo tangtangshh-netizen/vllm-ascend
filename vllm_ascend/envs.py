@@ -90,6 +90,16 @@ env_variables: dict[str, Callable[[], Any]] = {
     # Control the aclrtMemcpyBatchAsync compile path for KV cache offloading.
     # "1": force enable, "0": force disable, None: auto-detect from CANN headers.
     "VLLM_ASCEND_ENABLE_BATCH_MEMCPY": lambda: os.getenv("VLLM_ASCEND_ENABLE_BATCH_MEMCPY", None),
+    # Cache precomputed (1.0 + weight) for AscendGemmaRMSNorm to avoid
+    # per-forward scalar-add kernels. Default: 0 (disabled).
+    "VLLM_ASCEND_GEMMA_NORM_WEIGHT_CACHE": lambda: _bool_env("VLLM_ASCEND_GEMMA_NORM_WEIGHT_CACHE", False),
+    # Fuse SiluAndMul + MXFP8 dynamic activation quantization via
+    # torch_npu.npu_swiglu_mx_quant for MXFP8 RowParallelLinear down_proj.
+    # Default: 0 (disabled).
+    "VLLM_ASCEND_FUSE_SWIGLU_MX_QUANT": lambda: _bool_env("VLLM_ASCEND_FUSE_SWIGLU_MX_QUANT", False),
+    # Convert non-tied BF16/FP16 ParallelLMHead weights to FRACTAL_NZ when
+    # additional_config.weight_nz_mode == 2. Default: 0 (disabled).
+    "VLLM_ASCEND_LM_HEAD_NZ": lambda: _bool_env("VLLM_ASCEND_LM_HEAD_NZ", False),
 }
 
 # end-env-vars-definition

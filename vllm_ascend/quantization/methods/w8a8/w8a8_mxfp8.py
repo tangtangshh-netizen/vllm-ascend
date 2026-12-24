@@ -23,7 +23,11 @@ import torch_npu
 from vllm.config import get_current_vllm_config
 from vllm.logger import logger
 from vllm.model_executor.layers.fused_moe.activation import MoEActivation
-from vllm.model_executor.layers.fusion.quant_activation import QuantizedActivation, as_quantized_activation
+from vllm.model_executor.layers.fusion.quant_activation import (
+    QuantizedActivation,
+    as_quantized_activation,
+    expose_input_quant_key,
+)
 from vllm.model_executor.layers.linear import RowParallelLinear
 from vllm.model_executor.layers.quantization.utils.quant_utils import kMxfp8Dynamic
 from vllm.model_executor.utils import replace_parameter
@@ -368,6 +372,13 @@ class AscendW8A8MXFP8DynamicLinearMethod(AscendLinearScheme):
 
         layer.weight.data = layer._mxfp8_weight_buf
         layer.weight_scale.data = layer._mxfp8_scale_buf
+
+        if (
+            not any(layer.mxfp8_tp_padding)
+            and getattr(layer, "custom_op", None) is None
+            and getattr(layer, "input_is_parallel", True) is True
+        ):
+            expose_input_quant_key(layer, self)
 
         # Mark as transformed
         layer._mxfp8_transformed = True

@@ -20,6 +20,7 @@ from torch import nn
 from vllm.config import get_current_vllm_config
 from vllm.model_executor.layers.layernorm import GemmaRMSNorm, RMSNorm, RMSNormGated
 
+from vllm_ascend import envs
 from vllm_ascend.device.device_op import DeviceOperator
 from vllm_ascend.device.hardware_profile import (
     HardwareCapability,
@@ -126,6 +127,65 @@ class AscendRMSNorm(RMSNorm):
 
 
 class AscendGemmaRMSNorm(GemmaRMSNorm):
+    def __init__(self, hidden_size: int, eps: float = 1e-6) -> None:
+        super().__init__(hidden_size, eps)
+        self._use_gemma_weight_cache: bool = envs.VLLM_ASCEND_GEMMA_NORM_WEIGHT_CACHE
+        self.register_buffer("_gemma_weight_plus_one_cache", None, persistent=False)
+        self._gemma_weight_plus_one_version: int | None = None
+        self._gemma_weight_plus_one_ptr: int | None = None
+        self._orig_gemma_weight_loader = getattr(self.weight, "weight_loader", None)
+        if self._use_gemma_weight_cache:
+            # Wrap any existing weight_loader so checkpoint loading and weight
+            # reloads refresh the cached (1.0 + weight) tensor in place before
+            # eager or compiled forwards execute.
+            self.weight.weight_loader = self._gemma_weight_loader  # type: ignore[attr-defined]
+
+    def _gemma_weight_loader(self, param: torch.Tensor, loaded_weight: torch.Tensor) -> None:
+        if self._orig_gemma_weight_loader is not None:
+            self._orig_gemma_weight_loader(param, loaded_weight)
+        else:
+            from vllm.model_executor.model_loader.weight_utils import default_weight_loader
+
+            default_weight_loader(param, loaded_weight)
+        self._refresh_gemma_weight_plus_one()
+
+    def _apply(self, fn, recurse: bool = True):
+        # Clear cached tensor before device/dtype transforms so the next access
+        # materializes a fresh buffer matching the moved weight.
+        self._gemma_weight_plus_one_cache = None
+        self._gemma_weight_plus_one_version = None
+        self._gemma_weight_plus_one_ptr = None
+        return super()._apply(fn, recurse)
+
+    def _refresh_gemma_weight_plus_one(self) -> torch.Tensor | None:
+        weight = self.weight
+        if weight is None or weight.is_meta or weight.numel() == 0:
+            self._gemma_weight_plus_one_cache = None
+            self._gemma_weight_plus_one_version = None
+            self._gemma_weight_plus_one_ptr = None
+            return None
+        existing = self._gemma_weight_plus_one_cache
+        with torch.no_grad():
+            if (
+                isinstance(existing, torch.Tensor)
+                and existing.shape == weight.shape
+                and existing.dtype == weight.dtype
+                and existing.device == weight.device
+                and existing.is_contiguous()
+            ):
+                # Update in place to keep data_ptr stable for ACLGraph / compiled replay.
+                torch.add(weight.detach(), 1.0, out=existing)
+                cached = existing
+            else:
+                cached = (1.0 + weight.detach()).contiguous()
+                self._gemma_weight_plus_one_cache = cached
+        self._gemma_weight_plus_one_version = getattr(weight, "_version", None)
+        self._gemma_weight_plus_one_ptr = weight.data_ptr()
+        return cached
+
+    def _gemma_weight_plus_one(self) -> torch.Tensor:
+        return gemma_weight_plus_one(self)
+
     def forward_oot(
         self,
         x: torch.Tensor,
@@ -134,12 +194,56 @@ class AscendGemmaRMSNorm(GemmaRMSNorm):
         import torch_npu
 
         if residual is not None:
-            x, _, residual = torch_npu.npu_add_rms_norm(x, residual, 1.0 + self.weight, self.variance_epsilon)
+            weight_plus_one = gemma_weight_plus_one(self)
+            x, _, residual = torch_npu.npu_add_rms_norm(x, residual, weight_plus_one, self.variance_epsilon)
             return x, residual
+
+        if self._use_gemma_weight_cache and getattr(DeviceOperator, "gemma_rms_norm_uses_weight_plus_one", False):
+            # When the active device adaptor implements gemma RMSNorm via
+            # npu_rms_norm(x, 1 + weight), reuse the cached (1 + weight) tensor
+            # to avoid a per-forward scalar-add kernel.
+            x, _ = torch_npu.npu_rms_norm(x, gemma_weight_plus_one(self), self.variance_epsilon)
+            return x
 
         x = DeviceOperator.npu_gemma_rms_norm(x, self.weight, self.variance_epsilon)
 
         return x
+
+
+def gemma_weight_plus_one(norm: nn.Module) -> torch.Tensor:
+    """Return a cached ``(1.0 + weight)`` tensor for Gemma RMSNorm when enabled.
+
+    Computing ``1.0 + weight`` once per weight load avoids an ``[hidden]``
+    scalar-add kernel on every forward pass. Eager calls validate
+    device/dtype/shape/version/data_ptr and refresh in place when the weight is
+    updated; compiled forwards consume the already-materialized buffer directly.
+    """
+    weight = getattr(norm, "weight", None)
+    if not isinstance(weight, torch.Tensor):
+        raise TypeError(f"Expected Tensor weight on {type(norm).__name__}, got {type(weight).__name__}")
+    if not getattr(norm, "_use_gemma_weight_cache", False):
+        return 1.0 + weight
+    cached = getattr(norm, "_gemma_weight_plus_one_cache", None)
+    if torch.compiler.is_compiling():
+        if isinstance(cached, torch.Tensor):
+            return cached
+        return 1.0 + weight
+    if weight.is_meta or weight.numel() == 0:
+        return 1.0 + weight
+    if (
+        not isinstance(cached, torch.Tensor)
+        or cached.device != weight.device
+        or cached.dtype != weight.dtype
+        or cached.shape != weight.shape
+        or getattr(norm, "_gemma_weight_plus_one_version", None) != getattr(weight, "_version", None)
+        or getattr(norm, "_gemma_weight_plus_one_ptr", None) != weight.data_ptr()
+    ):
+        refresh = getattr(norm, "_refresh_gemma_weight_plus_one", None)
+        if callable(refresh):
+            cached = refresh()
+        else:
+            return 1.0 + weight
+    return cached if isinstance(cached, torch.Tensor) else 1.0 + weight
 
 
 class LayerNormFn(torch.autograd.Function):

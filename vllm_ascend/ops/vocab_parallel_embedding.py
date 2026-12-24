@@ -29,6 +29,7 @@ from vllm.config import get_current_vllm_config
 from vllm.distributed import divide
 from vllm.distributed.parallel_state import get_pcp_group, get_tp_group
 from vllm.forward_context import is_forward_context_available
+from vllm.logger import logger
 from vllm.model_executor.layers.linear import UnquantizedLinearMethod
 from vllm.model_executor.layers.logits_processor import LogitsProcessor
 from vllm.model_executor.layers.quantization.base_config import (
@@ -50,13 +51,107 @@ from vllm_ascend.distributed.parallel_state import (
     get_embed_tp_group,
     get_lmhead_tp_group,
 )
+from vllm_ascend import envs
 from vllm_ascend.utils import (
+    ACL_FORMAT_FRACTAL_ND,
+    ACL_FORMAT_FRACTAL_NZ,
     embedding_tp_enable,
     enable_pcp_embedding_lmhead_weight_sharding,
     get_potential_max_tokens,
     lmhead_tp_enable,
     lmhead_tp_pad_rows,
+    maybe_trans_nz,
 )
+
+
+_FRACTAL_NZ_DIM_ALIGN = 16
+
+
+def _config_has_tied_word_embeddings() -> bool:
+    try:
+        vllm_config = get_current_vllm_config()
+    except Exception:
+        return False
+    model_cfg = getattr(vllm_config, "model_config", None)
+    if model_cfg is None:
+        return False
+    hf_text_cfg = getattr(model_cfg, "hf_text_config", None)
+    if hf_text_cfg is not None and getattr(hf_text_cfg, "tie_word_embeddings", False):
+        return True
+    hf_cfg = getattr(model_cfg, "hf_config", None)
+    return bool(hf_cfg is not None and getattr(hf_cfg, "tie_word_embeddings", False))
+
+
+def _should_trans_lm_head_nz(layer: torch.nn.Module) -> bool:
+    if not envs.VLLM_ASCEND_LM_HEAD_NZ:
+        return False
+    if not isinstance(layer, ParallelLMHead):
+        return False
+    if getattr(layer, "_is_tied_weight", False) or _config_has_tied_word_embeddings():
+        return False
+    if getattr(layer, "skip_weight_nz_conversion", False):
+        return False
+    weight = getattr(layer, "weight", None)
+    if not isinstance(weight, torch.Tensor) or weight.is_meta or weight.ndim != 2:
+        return False
+    if weight.dtype not in (torch.bfloat16, torch.float16):
+        return False
+    if (
+        weight.shape[0] < _FRACTAL_NZ_DIM_ALIGN
+        or weight.shape[1] < _FRACTAL_NZ_DIM_ALIGN
+        or weight.shape[0] % _FRACTAL_NZ_DIM_ALIGN != 0
+        or weight.shape[1] % _FRACTAL_NZ_DIM_ALIGN != 0
+    ):
+        return False
+    return True
+
+
+class AscendUnquantizedEmbeddingMethod(UnquantizedEmbeddingMethod):
+    """Unquantized embedding method with optional non-tied LM-head FRACTAL_NZ conversion."""
+
+    def process_weights_after_loading(self, layer: torch.nn.Module) -> None:
+        super().process_weights_after_loading(layer)
+        if not _should_trans_lm_head_nz(layer):
+            return
+        import torch_npu
+
+        weight_param = getattr(layer, "weight", None)
+        if not isinstance(weight_param, torch.nn.Parameter):
+            return
+        weight = weight_param.data
+        if int(torch_npu.get_npu_format(weight)) == ACL_FORMAT_FRACTAL_NZ:
+            return
+        new_weight = maybe_trans_nz(weight.contiguous())
+        if int(torch_npu.get_npu_format(new_weight)) != ACL_FORMAT_FRACTAL_NZ:
+            logger.warning_once(
+                "VLLM_ASCEND_LM_HEAD_NZ=1 is enabled, but ParallelLMHead weight "
+                "remained ND (check additional_config.weight_nz_mode == 2)."
+            )
+            return
+        existing_buf = getattr(layer, "_lm_head_nz_weight_buf", None)
+        if (
+            isinstance(existing_buf, torch.Tensor)
+            and existing_buf.shape == new_weight.shape
+            and existing_buf.dtype == new_weight.dtype
+            and existing_buf.device == new_weight.device
+        ):
+            # In-place NZ-to-NZ copy keeps data_ptr stable across RL weight reloads.
+            existing_buf.copy_(new_weight)
+            weight_param.data = existing_buf
+        else:
+            layer._lm_head_nz_weight_buf = new_weight
+            weight_param.data = new_weight
+        del weight, new_weight
+
+    def restore_weights_for_rl_loading(self, layer: torch.nn.Module) -> None:
+        """Restore an NZ LM-head weight back to ND storage before RL weight reload."""
+        weight_param = getattr(layer, "weight", None)
+        if not isinstance(weight_param, torch.nn.Parameter):
+            return
+        import torch_npu
+
+        if int(torch_npu.get_npu_format(weight_param.data)) == ACL_FORMAT_FRACTAL_NZ:
+            weight_param.data = torch_npu.npu_format_cast(weight_param.data, ACL_FORMAT_FRACTAL_ND).contiguous()
 
 
 class VocabParallelMode(Enum):
@@ -259,7 +354,7 @@ class AscendVocabParallelEmbedding(VocabParallelEmbedding):
         if quant_method is None and quant_config is not None:
             quant_method = quant_config.get_quant_method(self, prefix=prefix)
         if quant_method is None:
-            quant_method = UnquantizedEmbeddingMethod()
+            quant_method = AscendUnquantizedEmbeddingMethod()
 
         # If we are making an embedding layer, then our quantization linear
         # method must implement the embedding operation. If we are another
@@ -491,6 +586,9 @@ class AscendParallelLMHead(ParallelLMHead):
             disable_tp=disable_tp,
             quant_method=quant_method,
         )
+        if type(getattr(self, "quant_method", None)) is UnquantizedEmbeddingMethod:
+            self.quant_method = AscendUnquantizedEmbeddingMethod()
+        self._is_tied_weight: bool = False
         self.quant_config = quant_config
         if bias:
             self.bias = Parameter(torch.empty(self.num_embeddings_per_partition, dtype=params_dtype))
@@ -503,6 +601,10 @@ class AscendParallelLMHead(ParallelLMHead):
             )
         else:
             self.register_parameter("bias", None)
+
+    def tie_weights(self, embed_tokens: VocabParallelEmbedding):
+        self._is_tied_weight = True
+        return super().tie_weights(embed_tokens)
 
 
 def requires_draft_vocab_dp_sync(embedding: VocabParallelEmbedding, lm_head: ParallelLMHead) -> bool:
