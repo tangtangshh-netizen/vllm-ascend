@@ -90,6 +90,12 @@ env_variables: dict[str, Callable[[], Any]] = {
     # Control the aclrtMemcpyBatchAsync compile path for KV cache offloading.
     # "1": force enable, "0": force disable, None: auto-detect from CANN headers.
     "VLLM_ASCEND_ENABLE_BATCH_MEMCPY": lambda: os.getenv("VLLM_ASCEND_ENABLE_BATCH_MEMCPY", None),
+    # Use refactored v2 small/large Triton kernels for split_qkv_rmsnorm_mrope.
+    "VLLM_ASCEND_MROPE_FUSED_V2": lambda: _bool_env("VLLM_ASCEND_MROPE_FUSED_V2", False),
+    # Reuse indexed MRoPE cos_sin across Qwen3.5 full-attention layers within one forward step.
+    "VLLM_ASCEND_QWEN35_MROPE_COS_SIN_REUSE": lambda: _bool_env(
+        "VLLM_ASCEND_QWEN35_MROPE_COS_SIN_REUSE", False
+    ),
 }
 
 # end-env-vars-definition

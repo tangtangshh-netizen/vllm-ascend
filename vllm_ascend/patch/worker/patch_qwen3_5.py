@@ -23,6 +23,7 @@ from functools import wraps
 import torch
 from vllm.config import VllmConfig
 from vllm.distributed import tensor_model_parallel_all_gather
+from vllm.forward_context import get_forward_context
 from vllm.distributed.parallel_state import get_pp_group
 from vllm.model_executor.layers.fusion.quant_activation import QuantizedActivation
 from vllm.model_executor.layers.mamba.gdn.qwen_gdn_linear_attn import QwenGatedDeltaNetAttention as _GDNBaseCls
@@ -37,6 +38,7 @@ except ImportError:
     IntermediateTensors = None
 from vllm.model_executor.models.qwen3_next import Qwen3NextForCausalLM
 
+import vllm_ascend.envs as envs
 from vllm_ascend.attention.gdn import AscendGatedDeltaNetAttention, initialize_packed_conv_weight
 from vllm_ascend.device.hardware_profile import HardwareCapability, get_current_hardware_profile
 from vllm_ascend.models.common.ops.fused_norm_quant import maybe_fused_add_norm_quant
@@ -132,20 +134,63 @@ def _uses_multimodal_rope(attention: Qwen3NextAttention) -> bool:
     return "qwen3_5" in attention.config.model_type and hasattr(attention.rotary_emb, "mrope_section")
 
 
+def _get_mrope_cos_sin(
+    rotary_emb: torch.nn.Module,
+    positions: torch.Tensor,
+    device: torch.device,
+    dtype: torch.dtype,
+) -> torch.Tensor:
+    """Index MRoPE cos_sin, optionally reusing the result across layers within one forward step."""
+    cos_sin_cache = rotary_emb.cos_sin_cache
+    reuse_enabled = envs.VLLM_ASCEND_QWEN35_MROPE_COS_SIN_REUSE
+    use_single_plane = bool(reuse_enabled and positions.ndim == 1 and envs.VLLM_ASCEND_MROPE_FUSED_V2)
+
+    step_cache: dict | None = None
+    cache_key = None
+    if reuse_enabled:
+        try:
+            fwd_ctx = get_forward_context()
+        except AssertionError:
+            fwd_ctx = None
+        if fwd_ctx is not None:
+            step_cache = getattr(fwd_ctx, "_qwen35_mrope_cos_sin_cache", None)
+            if step_cache is None:
+                step_cache = {}
+                setattr(fwd_ctx, "_qwen35_mrope_cos_sin_cache", step_cache)
+            cache_key = (id(cos_sin_cache), id(positions), device, dtype, use_single_plane)
+            cached = step_cache.get(cache_key)
+            if cached is not None:
+                return cached
+
+    if use_single_plane:
+        base = cos_sin_cache[positions]
+        if base.device != device:
+            base = base.to(device)
+        if base.dtype != dtype:
+            base = base.to(dtype)
+        cos_sin = base.unsqueeze(0).expand(3, -1, -1)
+    else:
+        pos = positions.unsqueeze(0).expand(3, -1) if positions.ndim == 1 else positions
+        cos_sin = cos_sin_cache[pos]
+        if cos_sin.device != device:
+            cos_sin = cos_sin.to(device)
+        if cos_sin.dtype != dtype:
+            cos_sin = cos_sin.to(dtype)
+
+    if step_cache is not None and cache_key is not None:
+        step_cache[cache_key] = cos_sin
+    return cos_sin
+
+
 class AscendQwen3NextAttention(Qwen3NextAttention):
     def forward(
         self, positions: torch.Tensor, hidden_states: torch.Tensor | QuantizedActivation, output: torch.Tensor = None
     ):
         qkv, _ = self.qkv_proj(hidden_states)
         if _uses_multimodal_rope(self):
-            # MRV2 MTP uses 1D text positions; the fused kernel reads three planes.
-            if positions.ndim == 1:
-                positions = positions.unsqueeze(0).expand(3, -1)
-            cos_sin = self.rotary_emb.cos_sin_cache[positions]
-            if cos_sin.device != qkv.device:
-                cos_sin = cos_sin.to(qkv.device)
-            if cos_sin.dtype != qkv.dtype:
-                cos_sin = cos_sin.to(qkv.dtype)
+            # MRV2 MTP uses 1D text positions; the fused kernel reads three planes
+            # (or a single-plane broadcast view when Opt-5 v2 + Opt-2 reuse are enabled).
+            cos_sin = _get_mrope_cos_sin(self.rotary_emb, positions, qkv.device, qkv.dtype)
 
             q, k, v, gate = torch.ops.vllm.triton_split_qkv_rmsnorm_mrope(
                 qkv=qkv,

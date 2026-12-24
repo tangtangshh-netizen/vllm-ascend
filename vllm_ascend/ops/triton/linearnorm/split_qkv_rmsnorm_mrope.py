@@ -20,7 +20,14 @@ import torch
 from vllm.triton_utils import tl, triton
 from vllm.utils.torch_utils import direct_register_custom_op
 
-from vllm_ascend.ops.triton.triton_utils import extract_slice, get_vectorcore_num, insert_slice
+import vllm_ascend.envs as envs
+from vllm_ascend.ops.triton.triton_utils import (
+    DEFAULT_UB_SIZE_BYTES,
+    extract_slice,
+    get_ub_size_bytes,
+    get_vectorcore_num,
+    insert_slice,
+)
 
 
 def _index_payload_width(head_size: int) -> int:
@@ -488,6 +495,592 @@ def split_qkv_rmsnorm_mrope_kernel(
             )
 
 
+
+
+def _get_mrope_ub_budget_bytes() -> int:
+    """Return NPU UB size in bytes, falling back safely when Triton properties are uninitialized."""
+    try:
+        return get_ub_size_bytes()
+    except AssertionError:
+        return DEFAULT_UB_SIZE_BYTES
+
+
+def _select_mrope_v2_max_head_tile(
+    head_size: int,
+    has_gate: bool,
+    ub_bytes: int | None = None,
+) -> int:
+    """Compute the maximum HEAD_TILE that fits safely inside the hardware UB budget."""
+    budget = _get_mrope_ub_budget_bytes() if ub_bytes is None else ub_bytes
+    usable_bytes = int(budget * 0.75)
+    bytes_per_elem = 32 if has_gate else 24
+    max_ht = usable_bytes // max(1, head_size * bytes_per_elem)
+    return max(1, min(32, max_ht))
+
+
+def _select_mrope_v2_large_tiles(
+    head_size: int,
+    has_gate: bool,
+    block_m: int | None = None,
+    head_tile: int | None = None,
+    ub_bytes: int | None = None,
+) -> tuple[int, int]:
+    """Select (BLOCK_M, HEAD_TILE) for the v2 large kernel respecting the hardware UB budget."""
+    bm = 4 if block_m is None else block_m
+    ht = 4 if head_tile is None else head_tile
+    if block_m is not None and head_tile is not None:
+        return bm, ht
+    budget = _get_mrope_ub_budget_bytes() if ub_bytes is None else ub_bytes
+    usable_bytes = int(budget * 0.75)
+    bytes_per_elem = 32 if has_gate else 24
+    while bm * ht * head_size * bytes_per_elem > usable_bytes and (bm > 1 or ht > 1):
+        if block_m is None and bm >= ht and bm > 1:
+            bm = max(1, bm // 2)
+        elif head_tile is None and ht > 1:
+            ht = max(1, ht // 2)
+        elif block_m is None and bm > 1:
+            bm = max(1, bm // 2)
+        else:
+            break
+    return bm, ht
+
+
+@triton.jit(
+    do_not_specialize=[
+        "stride_qkv_t",
+        "stride_cs_p",
+        "stride_cs_t",
+        "mrope_section_t",
+        "mrope_section_h",
+        "mrope_section_w",
+    ]
+)
+def split_qkv_rmsnorm_mrope_v2_small_kernel(
+    in_qkv_ptr,
+    q_weight_ptr,
+    q_bias_ptr,
+    k_weight_ptr,
+    k_bias_ptr,
+    cos_sin_ptr,
+    out_q_ptr,
+    out_k_ptr,
+    out_v_ptr,
+    out_gate_ptr,
+    stride_qkv_t,
+    stride_cs_p,
+    stride_cs_t,
+    mrope_section_t,
+    mrope_section_h,
+    mrope_section_w,
+    num_q_heads: tl.constexpr,
+    num_kv_heads: tl.constexpr,
+    head_size: tl.constexpr,
+    q_size: tl.constexpr,
+    kv_size: tl.constexpr,
+    eps: tl.constexpr,
+    has_q_bias: tl.constexpr,
+    has_k_bias: tl.constexpr,
+    has_gate: tl.constexpr,
+    is_interleaved: tl.constexpr,
+    half_rope_dim: tl.constexpr,
+    gate_size: tl.constexpr,
+    HEAD_TILE: tl.constexpr,
+    KV_TILE: tl.constexpr,
+    Q_GROUPS: tl.constexpr,
+    SINGLE_PLANE_ROPE: tl.constexpr,
+):
+    tok = tl.program_id(0)
+    bid = tl.program_id(1)
+
+    cos_offsets = tl.arange(0, half_rope_dim)
+    t_mask = cos_offsets < mrope_section_t
+    h_mask = (mrope_section_t - 1 < cos_offsets) & (cos_offsets < mrope_section_t + mrope_section_h)
+    w_mask = (mrope_section_t + mrope_section_h - 1 < cos_offsets) & (
+        cos_offsets < mrope_section_t + mrope_section_h + mrope_section_w
+    )
+    if is_interleaved:
+        h_mask = ((cos_offsets % 3) == 1) & (cos_offsets <= 3 * mrope_section_h)
+        w_mask = ((cos_offsets % 3) == 2) & (cos_offsets <= 3 * mrope_section_w)
+        t_mask = ~(h_mask | w_mask)
+
+    if SINGLE_PLANE_ROPE:
+        cos_row = tl.load(cos_sin_ptr + tok * stride_cs_t + cos_offsets).to(tl.float32)
+        sin_row = tl.load(cos_sin_ptr + tok * stride_cs_t + half_rope_dim + cos_offsets).to(tl.float32)
+    else:
+        base = cos_sin_ptr + tok * stride_cs_t
+        t_cos = tl.load(base + cos_offsets, mask=t_mask, other=0.0)
+        h_cos = tl.load(base + stride_cs_p + cos_offsets, mask=h_mask, other=0.0)
+        w_cos = tl.load(base + 2 * stride_cs_p + cos_offsets, mask=w_mask, other=0.0)
+        cos_row = (t_cos + h_cos + w_cos).to(tl.float32)
+        sin_base = base + half_rope_dim
+        t_sin = tl.load(sin_base + cos_offsets, mask=t_mask, other=0.0)
+        h_sin = tl.load(sin_base + stride_cs_p + cos_offsets, mask=h_mask, other=0.0)
+        w_sin = tl.load(sin_base + 2 * stride_cs_p + cos_offsets, mask=w_mask, other=0.0)
+        sin_row = (t_sin + h_sin + w_sin).to(tl.float32)
+
+    d_offs = tl.arange(0, head_size)
+    q_w = tl.load(q_weight_ptr + d_offs).to(tl.float32)
+    k_w = tl.load(k_weight_ptr + d_offs).to(tl.float32)
+    if has_q_bias:
+        q_b = tl.load(q_bias_ptr + d_offs).to(tl.float32)
+    if has_k_bias:
+        k_b = tl.load(k_bias_ptr + d_offs).to(tl.float32)
+
+    if has_gate:
+        q_head_stride = 2 * head_size
+        k_base = 2 * q_size
+        qg_offs = tl.arange(0, 2 * head_size)
+    else:
+        q_head_stride = head_size
+        k_base = q_size
+
+    if bid < Q_GROUPS:
+        q_head_r = bid * HEAD_TILE + tl.arange(0, HEAD_TILE)
+        q_hm = q_head_r < num_q_heads
+        if has_gate:
+            qg_off = tok * stride_qkv_t + q_head_r[:, None] * q_head_stride + qg_offs[None, :]
+            qg_raw = tl.load(in_qkv_ptr + qg_off, mask=q_hm[:, None], other=0.0)
+            q_raw = extract_slice(qg_raw, offsets=(0, 0), sizes=(HEAD_TILE, head_size), strides=(1, 1))
+            gate_raw = extract_slice(qg_raw, offsets=(0, head_size), sizes=(HEAD_TILE, head_size), strides=(1, 1))
+        else:
+            q_off = tok * stride_qkv_t + q_head_r[:, None] * q_head_stride + d_offs[None, :]
+            q_raw = tl.load(in_qkv_ptr + q_off, mask=q_hm[:, None], other=0.0)
+        q = q_raw.to(tl.float32)
+        q_var = tl.sum(q * q, axis=1) / head_size
+        q_inv = 1.0 / tl.sqrt(q_var + eps)
+        qn = q * q_inv[:, None]
+        qn = qn * q_w[None, :]
+        if has_q_bias:
+            qn = qn + q_b[None, :]
+
+        qx1 = extract_slice(qn, offsets=(0, 0), sizes=(HEAD_TILE, half_rope_dim), strides=(1, 1))
+        qx2 = extract_slice(qn, offsets=(0, half_rope_dim), sizes=(HEAD_TILE, half_rope_dim), strides=(1, 1))
+        qcos_h = tl.broadcast_to(cos_row[None, :], (HEAD_TILE, half_rope_dim))
+        qsin_h = tl.broadcast_to(sin_row[None, :], (HEAD_TILE, half_rope_dim))
+        qrot1 = qx1 * qcos_h - qx2 * qsin_h
+        qrot2 = qx2 * qcos_h + qx1 * qsin_h
+        q_out = insert_slice(qn, qrot1, offsets=(0, 0), sizes=(HEAD_TILE, half_rope_dim), strides=(1, 1))
+        q_out = insert_slice(
+            q_out, qrot2, offsets=(0, half_rope_dim), sizes=(HEAD_TILE, half_rope_dim), strides=(1, 1)
+        )
+        q_out_base = out_q_ptr + tok * q_size + q_head_r[:, None] * head_size
+        tl.store(q_out_base + d_offs[None, :], q_out.to(q_raw.dtype), mask=q_hm[:, None])
+
+        if has_gate:
+            tl.store(
+                out_gate_ptr + tok * gate_size + q_head_r[:, None] * head_size + d_offs[None, :],
+                gate_raw,
+                mask=q_hm[:, None],
+            )
+    else:
+        kv_gid = bid - Q_GROUPS
+        kv_head_r = kv_gid * KV_TILE + tl.arange(0, KV_TILE)
+        kv_hm = kv_head_r < num_kv_heads
+
+        k_off = tok * stride_qkv_t + k_base + kv_head_r[:, None] * head_size + d_offs[None, :]
+        k_raw = tl.load(in_qkv_ptr + k_off, mask=kv_hm[:, None], other=0.0)
+        k = k_raw.to(tl.float32)
+        k_var = tl.sum(k * k, axis=1) / head_size
+        k_inv = 1.0 / tl.sqrt(k_var + eps)
+        kn = k * k_inv[:, None]
+        kn = kn * k_w[None, :]
+        if has_k_bias:
+            kn = kn + k_b[None, :]
+
+        kx1 = extract_slice(kn, offsets=(0, 0), sizes=(KV_TILE, half_rope_dim), strides=(1, 1))
+        kx2 = extract_slice(kn, offsets=(0, half_rope_dim), sizes=(KV_TILE, half_rope_dim), strides=(1, 1))
+        kcos_h = tl.broadcast_to(cos_row[None, :], (KV_TILE, half_rope_dim))
+        ksin_h = tl.broadcast_to(sin_row[None, :], (KV_TILE, half_rope_dim))
+        krot1 = kx1 * kcos_h - kx2 * ksin_h
+        krot2 = kx2 * kcos_h + kx1 * ksin_h
+        k_out = insert_slice(kn, krot1, offsets=(0, 0), sizes=(KV_TILE, half_rope_dim), strides=(1, 1))
+        k_out = insert_slice(
+            k_out, krot2, offsets=(0, half_rope_dim), sizes=(KV_TILE, half_rope_dim), strides=(1, 1)
+        )
+        k_out_base = out_k_ptr + tok * kv_size + kv_head_r[:, None] * head_size
+        tl.store(k_out_base + d_offs[None, :], k_out.to(k_raw.dtype), mask=kv_hm[:, None])
+
+        v_off = tok * stride_qkv_t + k_base + kv_size + kv_head_r[:, None] * head_size + d_offs[None, :]
+        v_raw = tl.load(in_qkv_ptr + v_off, mask=kv_hm[:, None])
+        tl.store(
+            out_v_ptr + tok * kv_size + kv_head_r[:, None] * head_size + d_offs[None, :],
+            v_raw,
+            mask=kv_hm[:, None],
+        )
+
+
+@triton.jit(
+    do_not_specialize=[
+        "stride_qkv_t",
+        "stride_cs_p",
+        "stride_cs_t",
+        "T",
+        "tiles_per_prog",
+        "num_tiles",
+        "mrope_section_t",
+        "mrope_section_h",
+        "mrope_section_w",
+    ]
+)
+def split_qkv_rmsnorm_mrope_v2_large_kernel(
+    in_qkv_ptr,
+    q_weight_ptr,
+    q_bias_ptr,
+    k_weight_ptr,
+    k_bias_ptr,
+    cos_sin_ptr,
+    out_q_ptr,
+    out_k_ptr,
+    out_v_ptr,
+    out_gate_ptr,
+    T,
+    tiles_per_prog,
+    num_tiles,
+    stride_qkv_t,
+    stride_cs_p,
+    stride_cs_t,
+    mrope_section_t,
+    mrope_section_h,
+    mrope_section_w,
+    num_q_heads: tl.constexpr,
+    num_kv_heads: tl.constexpr,
+    head_size: tl.constexpr,
+    q_size: tl.constexpr,
+    kv_size: tl.constexpr,
+    eps: tl.constexpr,
+    has_q_bias: tl.constexpr,
+    has_k_bias: tl.constexpr,
+    has_gate: tl.constexpr,
+    is_interleaved: tl.constexpr,
+    half_rope_dim: tl.constexpr,
+    BLOCK_M: tl.constexpr,
+    HEAD_TILE: tl.constexpr,
+    KV_TILE: tl.constexpr,
+    Q_BLOCKS: tl.constexpr,
+    KV_BLOCKS: tl.constexpr,
+    SINGLE_PLANE_ROPE: tl.constexpr,
+):
+    pid = tl.program_id(0)
+
+    cos_offsets = tl.arange(0, half_rope_dim)
+    t_mask = cos_offsets < mrope_section_t
+    h_mask = (mrope_section_t - 1 < cos_offsets) & (cos_offsets < mrope_section_t + mrope_section_h)
+    w_mask = (mrope_section_t + mrope_section_h - 1 < cos_offsets) & (
+        cos_offsets < mrope_section_t + mrope_section_h + mrope_section_w
+    )
+    if is_interleaved:
+        h_mask = ((cos_offsets % 3) == 1) & (cos_offsets <= 3 * mrope_section_h)
+        w_mask = ((cos_offsets % 3) == 2) & (cos_offsets <= 3 * mrope_section_w)
+        t_mask = ~(h_mask | w_mask)
+
+    d_offs = tl.arange(0, head_size)
+    q_w = tl.load(q_weight_ptr + d_offs).to(tl.float32)
+    k_w = tl.load(k_weight_ptr + d_offs).to(tl.float32)
+    if has_q_bias:
+        q_b = tl.load(q_bias_ptr + d_offs).to(tl.float32)
+    if has_k_bias:
+        k_b = tl.load(k_bias_ptr + d_offs).to(tl.float32)
+
+    if has_gate:
+        q_head_stride = 2 * head_size
+        k_base = 2 * q_size
+    else:
+        q_head_stride = head_size
+        k_base = q_size
+
+    start_tile = pid * tiles_per_prog
+    end_tile = tl.minimum(start_tile + tiles_per_prog, num_tiles)
+    for tile in range(start_tile, end_tile):
+        t0 = tile * BLOCK_M
+        t_vec = t0 + tl.arange(0, BLOCK_M)
+        row_mask = t_vec < T
+
+        if SINGLE_PLANE_ROPE:
+            cos_tile = tl.load(
+                cos_sin_ptr + t_vec[:, None] * stride_cs_t + cos_offsets[None, :],
+                mask=row_mask[:, None],
+                other=0.0,
+            ).to(tl.float32)
+            sin_tile = tl.load(
+                cos_sin_ptr + t_vec[:, None] * stride_cs_t + half_rope_dim + cos_offsets[None, :],
+                mask=row_mask[:, None],
+                other=0.0,
+            ).to(tl.float32)
+        else:
+            base = cos_sin_ptr + t_vec[:, None] * stride_cs_t + cos_offsets[None, :]
+            t_cos = tl.load(base, mask=row_mask[:, None] & t_mask[None, :], other=0.0)
+            h_cos = tl.load(base + stride_cs_p, mask=row_mask[:, None] & h_mask[None, :], other=0.0)
+            w_cos = tl.load(base + 2 * stride_cs_p, mask=row_mask[:, None] & w_mask[None, :], other=0.0)
+            cos_tile = (t_cos + h_cos + w_cos).to(tl.float32)
+            sin_base = base + half_rope_dim
+            t_sin = tl.load(sin_base, mask=row_mask[:, None] & t_mask[None, :], other=0.0)
+            h_sin = tl.load(sin_base + stride_cs_p, mask=row_mask[:, None] & h_mask[None, :], other=0.0)
+            w_sin = tl.load(sin_base + 2 * stride_cs_p, mask=row_mask[:, None] & w_mask[None, :], other=0.0)
+            sin_tile = (t_sin + h_sin + w_sin).to(tl.float32)
+
+        cos_rows_q = tl.reshape(
+            tl.broadcast_to(cos_tile[:, None, :], (BLOCK_M, HEAD_TILE, half_rope_dim)),
+            (BLOCK_M * HEAD_TILE, half_rope_dim),
+        )
+        sin_rows_q = tl.reshape(
+            tl.broadcast_to(sin_tile[:, None, :], (BLOCK_M, HEAD_TILE, half_rope_dim)),
+            (BLOCK_M * HEAD_TILE, half_rope_dim),
+        )
+
+        # Q (and gate) head tiles
+        for qt in range(Q_BLOCKS):
+            qh0 = qt * HEAD_TILE
+            qr = tl.arange(0, BLOCK_M * HEAD_TILE)
+            qtok_r = t0 + qr // HEAD_TILE
+            qhead_r = qh0 + qr % HEAD_TILE
+            qrm = (qtok_r < T) & (qhead_r < num_q_heads)
+            q_out_base = qtok_r[:, None] * q_size + qhead_r[:, None] * head_size
+
+            q_off = qtok_r[:, None] * stride_qkv_t + qhead_r[:, None] * q_head_stride + d_offs[None, :]
+            q_raw = tl.load(in_qkv_ptr + q_off, mask=qrm[:, None], other=0.0)
+            if has_gate:
+                gate_raw = tl.load(in_qkv_ptr + q_off + head_size, mask=qrm[:, None])
+
+            q = q_raw.to(tl.float32)
+            q_var = tl.sum(q * q, axis=1) / head_size
+            q_inv = 1.0 / tl.sqrt(q_var + eps)
+            qn = q * q_inv[:, None]
+            qn = qn * q_w[None, :]
+            if has_q_bias:
+                qn = qn + q_b[None, :]
+
+            qx1 = extract_slice(qn, offsets=(0, 0), sizes=(BLOCK_M * HEAD_TILE, half_rope_dim), strides=(1, 1))
+            qx2 = extract_slice(
+                qn, offsets=(0, half_rope_dim), sizes=(BLOCK_M * HEAD_TILE, half_rope_dim), strides=(1, 1)
+            )
+            qrot1 = qx1 * cos_rows_q - qx2 * sin_rows_q
+            qrot2 = qx2 * cos_rows_q + qx1 * sin_rows_q
+            q_out = insert_slice(qn, qrot1, offsets=(0, 0), sizes=(BLOCK_M * HEAD_TILE, half_rope_dim), strides=(1, 1))
+            q_out = insert_slice(
+                q_out,
+                qrot2,
+                offsets=(0, half_rope_dim),
+                sizes=(BLOCK_M * HEAD_TILE, half_rope_dim),
+                strides=(1, 1),
+            )
+            tl.store(out_q_ptr + q_out_base + d_offs[None, :], q_out.to(q_raw.dtype), mask=qrm[:, None])
+            if has_gate:
+                tl.store(out_gate_ptr + q_out_base + d_offs[None, :], gate_raw, mask=qrm[:, None])
+
+        if KV_TILE == HEAD_TILE:
+            cos_rows_k = cos_rows_q
+            sin_rows_k = sin_rows_q
+        else:
+            cos_rows_k = tl.reshape(
+                tl.broadcast_to(cos_tile[:, None, :], (BLOCK_M, KV_TILE, half_rope_dim)),
+                (BLOCK_M * KV_TILE, half_rope_dim),
+            )
+            sin_rows_k = tl.reshape(
+                tl.broadcast_to(sin_tile[:, None, :], (BLOCK_M, KV_TILE, half_rope_dim)),
+                (BLOCK_M * KV_TILE, half_rope_dim),
+            )
+
+        # K and V head tiles
+        for kt in range(KV_BLOCKS):
+            kh0 = kt * KV_TILE
+            kr = tl.arange(0, BLOCK_M * KV_TILE)
+            ktok_r = t0 + kr // KV_TILE
+            khead_r = kh0 + kr % KV_TILE
+            krm = (ktok_r < T) & (khead_r < num_kv_heads)
+
+            k_off = ktok_r[:, None] * stride_qkv_t + k_base + khead_r[:, None] * head_size + d_offs[None, :]
+            k_raw = tl.load(in_qkv_ptr + k_off, mask=krm[:, None], other=0.0)
+            k = k_raw.to(tl.float32)
+            k_var = tl.sum(k * k, axis=1) / head_size
+            k_inv = 1.0 / tl.sqrt(k_var + eps)
+            kn = k * k_inv[:, None]
+            kn = kn * k_w[None, :]
+            if has_k_bias:
+                kn = kn + k_b[None, :]
+
+            kx1 = extract_slice(kn, offsets=(0, 0), sizes=(BLOCK_M * KV_TILE, half_rope_dim), strides=(1, 1))
+            kx2 = extract_slice(
+                kn, offsets=(0, half_rope_dim), sizes=(BLOCK_M * KV_TILE, half_rope_dim), strides=(1, 1)
+            )
+            krot1 = kx1 * cos_rows_k - kx2 * sin_rows_k
+            krot2 = kx2 * cos_rows_k + kx1 * sin_rows_k
+            k_out = insert_slice(kn, krot1, offsets=(0, 0), sizes=(BLOCK_M * KV_TILE, half_rope_dim), strides=(1, 1))
+            k_out = insert_slice(
+                k_out,
+                krot2,
+                offsets=(0, half_rope_dim),
+                sizes=(BLOCK_M * KV_TILE, half_rope_dim),
+                strides=(1, 1),
+            )
+            k_out_base = ktok_r[:, None] * kv_size + khead_r[:, None] * head_size
+            tl.store(out_k_ptr + k_out_base + d_offs[None, :], k_out.to(k_raw.dtype), mask=krm[:, None])
+
+            v_off = ktok_r[:, None] * stride_qkv_t + k_base + kv_size + khead_r[:, None] * head_size + d_offs[None, :]
+            v_raw = tl.load(in_qkv_ptr + v_off, mask=krm[:, None])
+            tl.store(out_v_ptr + k_out_base + d_offs[None, :], v_raw, mask=krm[:, None])
+
+
+def _run_split_qkv_rmsnorm_mrope_v2(
+    qkv: torch.Tensor,
+    q_weight: torch.Tensor,
+    k_weight: torch.Tensor,
+    cos_sin: torch.Tensor,
+    num_q_heads: int,
+    num_kv_heads: int,
+    head_size: int,
+    eps: float,
+    mrope_section: list[int],
+    is_interleaved: bool,
+    rope_dim: int | None = None,
+    q_bias: torch.Tensor | None = None,
+    k_bias: torch.Tensor | None = None,
+    has_gate: bool = False,
+    gate_output: torch.Tensor | None = None,
+    *,
+    block_m: int | None = None,
+    head_tile: int | None = None,
+    small_head_tile: int | None = None,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor] | None:
+    if qkv.ndim != 2 or cos_sin.ndim != 3 or cos_sin.shape[0] != 3 or cos_sin.stride(-1) != 1:
+        return None
+    if qkv.stride(-1) != 1:
+        qkv = qkv.contiguous()
+
+    num_tokens = qkv.shape[0]
+    q_size = num_q_heads * head_size
+    kv_size = num_kv_heads * head_size
+    gate_size = q_size if has_gate else 0
+    if rope_dim is None:
+        rope_dim = head_size
+    half_rope_dim = rope_dim // 2
+
+    q_output = torch.empty(num_tokens, q_size, device=qkv.device, dtype=qkv.dtype)
+    k_output = torch.empty(num_tokens, kv_size, device=qkv.device, dtype=qkv.dtype)
+    v_output = torch.empty(num_tokens, kv_size, device=qkv.device, dtype=qkv.dtype)
+    if gate_output is None:
+        gate_output = torch.empty(num_tokens, gate_size, device=qkv.device, dtype=qkv.dtype)
+    else:
+        _validate_gate_output(gate_output, qkv, gate_size)
+    if num_tokens == 0:
+        return q_output, k_output, v_output, gate_output
+
+    single_plane = bool(cos_sin.stride(0) == 0 and cos_sin.stride(2) == 1)
+    stride_qkv_t = int(qkv.stride(0))
+    stride_cs_p = int(cos_sin.stride(0))
+    stride_cs_t = int(cos_sin.stride(1))
+    has_q_bias = q_bias is not None
+    has_k_bias = k_bias is not None
+    q_bias_arg = q_bias if has_q_bias else q_weight
+    k_bias_arg = k_bias if has_k_bias else k_weight
+    core_num = get_vectorcore_num()
+
+    if num_tokens < core_num and block_m is None and head_tile is None:
+        max_ht = _select_mrope_v2_max_head_tile(head_size, has_gate)
+        max_kt = _select_mrope_v2_max_head_tile(head_size, False)
+        kt = min(8, max_kt, triton.next_power_of_2(max(1, num_kv_heads)))
+        kv_blocks = triton.cdiv(num_kv_heads, kt)
+        if small_head_tile is not None:
+            ht = small_head_tile
+        else:
+            fine_ht = min(8, max_ht, triton.next_power_of_2(max(1, num_q_heads)))
+            if num_tokens * (triton.cdiv(num_q_heads, fine_ht) + kv_blocks) <= core_num:
+                ht = fine_ht
+            elif num_q_heads <= max_ht:
+                ht = num_q_heads
+            else:
+                q_groups_hint = triton.cdiv(num_q_heads, max_ht)
+                ht = triton.cdiv(num_q_heads, q_groups_hint)
+        q_groups = triton.cdiv(num_q_heads, ht)
+        grid = (num_tokens, q_groups + kv_blocks)
+        split_qkv_rmsnorm_mrope_v2_small_kernel[grid](
+            qkv,
+            q_weight,
+            q_bias_arg,
+            k_weight,
+            k_bias_arg,
+            cos_sin,
+            q_output,
+            k_output,
+            v_output,
+            gate_output,
+            stride_qkv_t,
+            stride_cs_p,
+            stride_cs_t,
+            mrope_section[0],
+            mrope_section[1],
+            mrope_section[2],
+            num_q_heads=num_q_heads,
+            num_kv_heads=num_kv_heads,
+            head_size=head_size,
+            q_size=q_size,
+            kv_size=kv_size,
+            eps=eps,
+            has_q_bias=has_q_bias,
+            has_k_bias=has_k_bias,
+            has_gate=has_gate,
+            is_interleaved=is_interleaved,
+            half_rope_dim=half_rope_dim,
+            gate_size=gate_size,
+            HEAD_TILE=ht,
+            KV_TILE=kt,
+            Q_GROUPS=q_groups,
+            SINGLE_PLANE_ROPE=single_plane,
+        )
+    else:
+        bm, ht = _select_mrope_v2_large_tiles(
+            head_size,
+            has_gate,
+            block_m=block_m,
+            head_tile=head_tile,
+        )
+        kt = min(ht, triton.next_power_of_2(max(1, num_kv_heads)))
+        q_blocks = triton.cdiv(num_q_heads, ht)
+        kv_blocks = triton.cdiv(num_kv_heads, kt)
+        num_tiles = triton.cdiv(num_tokens, bm)
+        max_programs = min(core_num * 2, num_tiles)
+        tiles_per_prog = triton.cdiv(num_tiles, max_programs)
+        num_programs = triton.cdiv(num_tiles, tiles_per_prog)
+        split_qkv_rmsnorm_mrope_v2_large_kernel[(num_programs,)](
+            qkv,
+            q_weight,
+            q_bias_arg,
+            k_weight,
+            k_bias_arg,
+            cos_sin,
+            q_output,
+            k_output,
+            v_output,
+            gate_output,
+            num_tokens,
+            tiles_per_prog,
+            num_tiles,
+            stride_qkv_t,
+            stride_cs_p,
+            stride_cs_t,
+            mrope_section[0],
+            mrope_section[1],
+            mrope_section[2],
+            num_q_heads=num_q_heads,
+            num_kv_heads=num_kv_heads,
+            head_size=head_size,
+            q_size=q_size,
+            kv_size=kv_size,
+            eps=eps,
+            has_q_bias=has_q_bias,
+            has_k_bias=has_k_bias,
+            has_gate=has_gate,
+            is_interleaved=is_interleaved,
+            half_rope_dim=half_rope_dim,
+            BLOCK_M=bm,
+            HEAD_TILE=ht,
+            KV_TILE=kt,
+            Q_BLOCKS=q_blocks,
+            KV_BLOCKS=kv_blocks,
+            SINGLE_PLANE_ROPE=single_plane,
+        )
+    return q_output, k_output, v_output, gate_output
+
+
 def _triton_split_qkv_rmsnorm_mrope(
     qkv: torch.Tensor,
     q_weight: torch.Tensor,
@@ -514,6 +1107,27 @@ def _triton_split_qkv_rmsnorm_mrope(
     positions, cos_sin is the full rotary table and Q/K weights are the raw
     zero-centered parameters; unit offsets are added in their dtype in-kernel.
     """
+    if envs.VLLM_ASCEND_MROPE_FUSED_V2 and positions is None and weight_offset == 0.0:
+        v2_res = _run_split_qkv_rmsnorm_mrope_v2(
+            qkv=qkv,
+            q_weight=q_weight,
+            k_weight=k_weight,
+            cos_sin=cos_sin,
+            num_q_heads=num_q_heads,
+            num_kv_heads=num_kv_heads,
+            head_size=head_size,
+            eps=eps,
+            mrope_section=mrope_section,
+            is_interleaved=is_interleaved,
+            rope_dim=rope_dim,
+            q_bias=q_bias,
+            k_bias=k_bias,
+            has_gate=has_gate,
+            gate_output=gate_output,
+        )
+        if v2_res is not None:
+            return v2_res
+
     core_num = get_vectorcore_num()
 
     q_size = num_q_heads * head_size
