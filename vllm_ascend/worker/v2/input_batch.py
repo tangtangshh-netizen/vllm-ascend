@@ -102,6 +102,8 @@ class AscendInputBatch(InputBatch):
     # attn_state is used to build attention metadata.
     attn_state: AscendAttentionState | None = None
     is_dummy: bool = False
+    # Scheduler-reported shared prefix blocks per KV cache group.
+    common_prefix_blocks: list[int] | None = None
 
     @classmethod
     def make_dummy(

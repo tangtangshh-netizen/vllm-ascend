@@ -287,6 +287,15 @@ class AscendMetadata:
     # for. Only used on the eager path -- graph capture bypasses the cache so
     # the metadata op executes inside the captured region.
     qfa_metadata_cache: dict = field(default_factory=dict)
+    # C8-MXFP cascade attention state. ``use_cascade`` is set by the C8
+    # metadata builder when the active step splits attention into a shared
+    # prefix pass and a per-request suffix pass. ``c8_cascade_prefix_len`` is
+    # a persistent device scalar refreshed in place by the builder every step
+    # so captured FULL graphs re-read the current shared-prefix length without
+    # host synchronization.
+    use_cascade: bool = False
+    c8_cascade_prefix_len: torch.Tensor | None = None
+    c8_cascade_prefix_cu_seqlens: torch.Tensor | None = None
     # Per-step scratch for the QFA INT8 backend, the same
     # step-cache pattern as qfa_metadata_cache.
     qfa_int8_step_cache: dict = field(default_factory=dict)

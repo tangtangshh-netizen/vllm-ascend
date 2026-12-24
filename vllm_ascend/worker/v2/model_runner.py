@@ -1340,6 +1340,11 @@ class NPUModelRunner(GPUModelRunner):
             # extra attributes for ascend npus.
             seq_lens_np=self.input_buffers.seq_lens_np,
             attn_state=attn_state,
+            common_prefix_blocks=(
+                list(scheduler_output.num_common_prefix_blocks)
+                if getattr(scheduler_output, "num_common_prefix_blocks", None)
+                else None
+            ),
             **mamba_prefill_checkpoint_fields(scheduler_output, req_ids),
         )
         # vLLM main (#57980) dropped the module-level maybe_partition_pcp_batch

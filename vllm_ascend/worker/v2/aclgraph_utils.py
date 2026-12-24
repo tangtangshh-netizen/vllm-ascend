@@ -40,6 +40,10 @@ from vllm.v1.worker.utils import AttentionGroup
 
 from vllm_ascend.ascend_config import get_ascend_config
 from vllm_ascend.ascend_forward_context import _EXTRA_CTX
+from vllm_ascend.attention.attention_c8_mxfp import (
+    c8_cascade_attn_enabled,
+    c8_cascade_capture_context,
+)
 from vllm_ascend.compilation.breakable_aclgraph import BreakableACLGraphWrapper
 from vllm_ascend.compilation.static_kernel import prepare_static_kernels
 from vllm_ascend.compilation.updatable_graph import (
@@ -118,6 +122,13 @@ class ModelAclGraphManager(AscendGraphManagerMixin, ModelCudaGraphManager):
         self.update_stream = self.model_runner.update_stream
         expert_offload.prepare_graph_capture(self, super().needs_capture)
         self.recovery_replayed_graphs: set[BatchExecutionDescriptor] | None = None
+        self.graphs: dict[BatchExecutionDescriptor, Any]
+        self._capture_descs: dict[CUDAGraphMode, list[BatchExecutionDescriptor]]
+        # Dedicated C8-MXFP cascade FULL graphs, selected per step via explicit
+        # cascade_active flag (self.graphs keeps normal FULL graphs).
+        self._cascade_graphs: dict[BatchExecutionDescriptor, Any] = {}
+        self._cascade_missing_graph_warned = False
+        self._cascade_graph_selected_logged = False
 
     def run_pw_graph(self, model: nn.Module, model_inputs: dict[str, Any]) -> Any:
         try:
@@ -128,11 +139,52 @@ class ModelAclGraphManager(AscendGraphManagerMixin, ModelCudaGraphManager):
                 if metadata is not None:
                     metadata.finish()
 
+    def _select_full_graph(self, desc: BatchExecutionDescriptor, *, cascade_active: bool) -> Any:
+        """Return the cascade or normal FULL graph for this step."""
+        if cascade_active:
+            graph = self._cascade_graphs.get(desc)
+            if graph is not None:
+                if not self._cascade_graph_selected_logged:
+                    self._cascade_graph_selected_logged = True
+                    logger.info("C8 cascade attention: replaying cascade FULL graph for %s", desc)
+                return graph
+            if not self._cascade_missing_graph_warned:
+                self._cascade_missing_graph_warned = True
+                logger.warning(
+                    "C8 cascade attention requested for %s but no cascade FULL graph was captured; "
+                    "falling back to the normal FULL graph.",
+                    desc,
+                )
+        return self.graphs[desc]
+
+    def _fullgraph_output(
+        self, desc: BatchExecutionDescriptor
+    ) -> torch.Tensor | tuple[torch.Tensor, list[torch.Tensor]]:
+        if not self.is_last_pp_rank:
+            assert self.intermediate_tensors is not None
+            return self.intermediate_tensors[: desc.num_tokens]
+        assert self.hidden_states is not None
+        hidden_states = self.hidden_states[: desc.num_tokens]
+        if not self.use_aux_hidden_state_outputs:
+            return hidden_states
+        return hidden_states, [x[: desc.num_tokens] for x in self.aux_hidden_states]
+
+    def _replay_selected_graph(self, desc: BatchExecutionDescriptor, graph: Any) -> None:
+        assert desc.cg_mode == CUDAGraphMode.FULL, f"Expected FULL mode, got {desc.cg_mode}"
+        from vllm.model_executor.offloader.base import get_offloader
+
+        get_offloader().sync_prev_onload()
+        graph.replay()
+
     def run_fullgraph(self, desc: BatchExecutionDescriptor) -> torch.Tensor | tuple[torch.Tensor, list[torch.Tensor]]:
         """Override run_fullgraph to update full graph params in run_fullgraph."""
         num_tokens = desc.num_tokens
         assert self.update_stream is not None
         attn_metadata = self.model_runner.model_state.attn_metadata
+        cascade_active = bool(
+            isinstance(attn_metadata, dict)
+            and any(getattr(md, "use_cascade", False) for md in attn_metadata.values())
+        )
         metadata = getattr(self.model_runner.model_state, "device_metadata", None)
         try:
             prepare_engram = getattr(self.model_runner.model_state, "prepare_engram", None)
@@ -152,10 +204,14 @@ class ModelAclGraphManager(AscendGraphManagerMixin, ModelCudaGraphManager):
                     ),
                 ):
                     prepare_engram()
-            if self.graphs[desc].tasks:
-                result = self._updatable_graph_replay(desc, attn_metadata)
-            else:
+            graph = self._select_full_graph(desc, cascade_active=cascade_active)
+            if getattr(graph, "tasks", None):
+                result = self._updatable_graph_replay(desc, attn_metadata, graph)
+            elif graph is self.graphs.get(desc):
                 result = super().run_fullgraph(desc)
+            else:
+                self._replay_selected_graph(desc, graph)
+                result = self._fullgraph_output(desc)
             if self.recovery_replayed_graphs is not None:
                 self.recovery_replayed_graphs.add(desc)
             logger.info_once("ACL graph replay is active for the V2 target model (logged once).")
@@ -164,14 +220,58 @@ class ModelAclGraphManager(AscendGraphManagerMixin, ModelCudaGraphManager):
             if metadata is not None:
                 metadata.finish_replay()
 
-    def _updatable_graph_replay(self, desc, attn_metadata):
-        graph = self.graphs[desc]
+    def _updatable_graph_replay(
+        self,
+        desc: BatchExecutionDescriptor,
+        attn_metadata: Any,
+        graph: Any | None = None,
+    ) -> torch.Tensor | tuple[torch.Tensor, list[torch.Tensor]]:
+        if graph is None:
+            graph = self.graphs[desc]
         assert isinstance(graph, UpdatableGraph)
         resolved_tasks = graph.resolve_tasks(ContextSource(attn_metadata))
         self.update_stream.wait_stream(torch.npu.current_stream())
-        ret = super().run_fullgraph(desc)
+        if graph is self.graphs.get(desc):
+            ret = super().run_fullgraph(desc)
+        else:
+            self._replay_selected_graph(desc, graph)
+            ret = self._fullgraph_output(desc)
         graph.update(self.update_stream, resolved_tasks)
         return ret
+
+    def _cascade_capture_threshold(self, attn_groups: list[list[AttentionGroup]]) -> int | None:
+        if not c8_cascade_attn_enabled():
+            return None
+        if not getattr(self.vllm_config.cache_config, "enable_prefix_caching", False):
+            return None
+        thresholds: list[int] = []
+        for groups in attn_groups:
+            for group in groups:
+                try:
+                    builder = group.get_metadata_builder(0)
+                except Exception:
+                    continue
+                if getattr(builder, "supports_cascade_full_graph", False):
+                    threshold = getattr(builder, "decode_threshold", None)
+                    if isinstance(threshold, int) and threshold > 0:
+                        thresholds.append(threshold)
+        return min(thresholds) if thresholds else None
+
+    @staticmethod
+    def _filter_cascade_capture_descs(
+        descs: list[BatchExecutionDescriptor],
+        decode_threshold: int,
+    ) -> list[BatchExecutionDescriptor]:
+        """Keep only FULL descriptors that can actually select a cascade graph."""
+        eligible: list[BatchExecutionDescriptor] = []
+        for desc in descs:
+            num_reqs = desc.num_reqs
+            if num_reqs is None or int(num_reqs) < 2:
+                continue
+            max_query_len = (int(desc.num_tokens) + int(num_reqs) - 1) // int(num_reqs)
+            if max_query_len <= decode_threshold:
+                eligible.append(desc)
+        return eligible
 
     def capture(
         self,
@@ -196,7 +296,7 @@ class ModelAclGraphManager(AscendGraphManagerMixin, ModelCudaGraphManager):
         capture_kwargs: dict[str, Any] = {} if vllm_version_is("0.35.0") else {"pp_handler": pp_handler}
         try:
             with communicator_switch():
-                return super().capture(
+                result = super().capture(
                     model,
                     model_state,
                     input_buffers,
@@ -210,6 +310,44 @@ class ModelAclGraphManager(AscendGraphManagerMixin, ModelCudaGraphManager):
                     progress_bar_desc=progress_bar_desc,
                     **capture_kwargs,
                 )
+                # Skip secondary cascade capture during bounded profiling sweeps.
+                decode_threshold = self._cascade_capture_threshold(attn_groups)
+                if decode_threshold is not None and getattr(self, "_max_full_descs_to_capture", None) is None:
+                    full_descs = list(self._capture_descs.get(CUDAGraphMode.FULL, ()))
+                    full_descs = self._filter_cascade_capture_descs(full_descs, decode_threshold)
+                    if full_descs:
+                        saved_graphs: dict[BatchExecutionDescriptor, Any] = self.graphs
+                        saved_capture_descs = self._capture_descs
+                        self.graphs = {}
+                        self._capture_descs = {CUDAGraphMode.FULL: full_descs}
+                        cascade_result: dict[BatchExecutionDescriptor, Any] = {}
+                        try:
+                            with c8_cascade_capture_context():
+                                super().capture(
+                                    model,
+                                    model_state,
+                                    input_buffers,
+                                    intermediate_tensors,
+                                    block_tables,
+                                    attn_groups,
+                                    kv_cache_config,
+                                    pcp_manager=pcp_manager,
+                                    use_aux_hidden_state_outputs=use_aux_hidden_state_outputs,
+                                    lora_capture_hook=lora_capture_hook,
+                                    progress_bar_desc=f"{progress_bar_desc} (cascade)",
+                                    **capture_kwargs,
+                                )
+                            cascade_result = self.graphs
+                        finally:
+                            self._capture_descs = saved_capture_descs
+                            self.graphs = saved_graphs
+                        if cascade_result:
+                            self._cascade_graphs = cascade_result
+                            logger.info_once(
+                                "C8 cascade attention: captured %d cascade FULL graphs",
+                                len(cascade_result),
+                            )
+                return result
         finally:
             # Input preparation can fail before ModelWithContext.forward runs.
             if metadata is not None:

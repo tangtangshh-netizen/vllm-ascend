@@ -284,6 +284,7 @@ def build_attn_metadata(
     slot_mapping_rows: tuple[torch.Tensor, ...] | None = None,
     common_metadata_callback=None,
     pre_step_metadata_callback: Callable[[dict[str, Any]], None] | None = None,
+    num_common_prefix_blocks: Sequence[int] | None = None,
 ) -> dict[str, Any]:
     """Build attention metadata for Ascend NPUs."""
     # Keep cache-group indices aligned with block_tables and slot_mappings.
@@ -392,12 +393,48 @@ def build_attn_metadata(
                 dsa_builder.tq_group_block_sizes = block_sizes
             plan = get_dsa_attn_kv_plan(dsa_builder.vllm_config, dsa_builder.compressor_ratio)
             formatted_slot_mappings = plan.format_dsa_slot_mapping(slot_mappings[:, :num_input_tokens], block_sizes)
+    _cascade_query_lens_np = None
+    if not for_cudagraph_capture and num_common_prefix_blocks is not None and num_actual_reqs > 0:
+        _qsl = (
+            query_start_loc_cpu[: num_actual_reqs + 1].numpy()
+            if isinstance(query_start_loc_cpu, torch.Tensor)
+            else np.asarray(query_start_loc_cpu[: num_actual_reqs + 1])
+        )
+        _cascade_query_lens_np = np.diff(_qsl)
     for i, kv_cache_spec in enumerate(kv_cache_groups):
         # Resident/hot storage groups have no Attention metadata consumer.
         if not attn_groups[i]:
             continue
         block_table = block_tables[i]
         slot_mapping = group_slot_mappings[i]
+        group_kv_spec = getattr(kv_cache_spec, "kv_cache_spec", kv_cache_spec)
+        _kv_specs = getattr(group_kv_spec, "kv_cache_specs", None)
+        if isinstance(_kv_specs, dict):
+            _specs = list(_kv_specs.values())
+            group_kv_spec = _specs[0] if _specs else None
+        group_common_prefix_len = 0
+        if (
+            not for_cudagraph_capture
+            and num_common_prefix_blocks is not None
+            and _cascade_query_lens_np is not None
+            and i < len(num_common_prefix_blocks)
+            and int(num_common_prefix_blocks[i]) > 0
+            and group_kv_spec is not None
+        ):
+            block_size = int(getattr(group_kv_spec, "block_size", 0) or 0)
+            common_prefix_len = int(num_common_prefix_blocks[i]) * block_size
+            if common_prefix_len > 0 and block_size > 0:
+                min_computed = None
+                if num_computed_tokens_cpu is not None:
+                    computed = num_computed_tokens_cpu[:num_actual_reqs]
+                    if computed.numel() > 0:
+                        min_computed = int(computed.min().item())
+                        common_prefix_len = min(common_prefix_len, min_computed)
+                common_prefix_len = (common_prefix_len // block_size) * block_size
+                if min_computed is not None and common_prefix_len > min_computed:
+                    common_prefix_len = 0
+                if common_prefix_len > 0 and isinstance(group_kv_spec, AttentionSpec):
+                    group_common_prefix_len = common_prefix_len
         # Hybrid drafters can configure causality per KV cache group.
         group_causal = causal if isinstance(causal, bool) else causal.get(i, True)
         common_v41_metadata: dict[Hashable, Any] = {}
@@ -453,6 +490,36 @@ def build_attn_metadata(
 
         for attn_group in attn_groups[i]:
             attn_metadata_builder = attn_group.get_metadata_builder(0)
+            builder_common_prefix_len = 0
+            if group_common_prefix_len > 0:
+                use_sliding = getattr(group_kv_spec, "sliding_window", None) is not None
+                use_local = getattr(group_kv_spec, "attention_chunk_size", None) is not None
+                builder_vllm_cfg = getattr(attn_metadata_builder, "vllm_config", None)
+                hf_cfg = getattr(getattr(builder_vllm_cfg, "model_config", None), "hf_text_config", None)
+                use_alibi = bool(
+                    getattr(group_kv_spec, "use_alibi", False)
+                    or getattr(attn_metadata_builder, "alibi_slopes", None) is not None
+                    or getattr(hf_cfg, "alibi", False)
+                )
+                try:
+                    if attn_metadata_builder.use_cascade_attention(
+                        common_prefix_len=group_common_prefix_len,
+                        query_lens=_cascade_query_lens_np,
+                        num_query_heads=int(getattr(group_kv_spec, "num_heads", 0) or 0),
+                        num_kv_heads=int(getattr(group_kv_spec, "num_kv_heads", 0) or 0),
+                        use_alibi=use_alibi,
+                        use_sliding_window=use_sliding,
+                        use_local_attention=use_local,
+                        num_sms=None,
+                        dcp_world_size=(
+                            int(parallel_config.decode_context_parallel_size)
+                            if parallel_config is not None
+                            else 1
+                        ),
+                    ):
+                        builder_common_prefix_len = group_common_prefix_len
+                except (AttributeError, NotImplementedError):
+                    builder_common_prefix_len = 0
             if callable(getattr(attn_metadata_builder, "prepare_step_metadata", None)):
                 step_metadata_builders.append((attn_group.layer_names, attn_metadata_builder))
             is_dsa_builder = isinstance(attn_metadata_builder, AscendDSAMetadataBuilder)
@@ -545,7 +612,7 @@ def build_attn_metadata(
                     if isinstance(attn_metadata_builder, GDNAttentionMetadataBuilder):
                         attn_metadata_extra_kwargs["num_actual_reqs"] = num_actual_reqs
                     metadata = attn_group.build_metadata(
-                        common_prefix_len=0,
+                        common_prefix_len=builder_common_prefix_len,
                         common_attn_metadata=variant_common,
                         **attn_metadata_extra_kwargs,
                     )

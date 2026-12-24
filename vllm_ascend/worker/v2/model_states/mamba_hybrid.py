@@ -672,4 +672,10 @@ class AscendMambaHybridModelState(MambaHybridModelState, AscendModelState):
             if decoder_replay is not None or xlite_enabled
             else None,
             pre_step_metadata_callback=pre_step_metadata_callback,
+            num_common_prefix_blocks=getattr(input_batch, "common_prefix_blocks", None),
+            num_computed_tokens_cpu=(
+                torch.from_numpy(input_batch.num_computed_tokens_np[: input_batch.num_reqs])
+                if getattr(input_batch, "common_prefix_blocks", None) is not None
+                else None
+            ),
         )

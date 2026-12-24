@@ -789,6 +789,12 @@ class AscendModelState(DefaultModelState):
             )
             if self.decoder_replay is not None or (xlite_cfg is not None and xlite_cfg.enabled)
             else None,
+            num_common_prefix_blocks=getattr(input_batch, "common_prefix_blocks", None),
+            num_computed_tokens_cpu=(
+                torch.from_numpy(input_batch.num_computed_tokens_np[: input_batch.num_reqs])
+                if getattr(input_batch, "common_prefix_blocks", None) is not None
+                else None
+            ),
         )
         self._prepare_decoder_replay(input_batch, cudagraph_mode, attn_groups, kv_cache_config)
         restored = False

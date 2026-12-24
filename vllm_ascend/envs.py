@@ -90,6 +90,12 @@ env_variables: dict[str, Callable[[], Any]] = {
     # Control the aclrtMemcpyBatchAsync compile path for KV cache offloading.
     # "1": force enable, "0": force disable, None: auto-detect from CANN headers.
     "VLLM_ASCEND_ENABLE_BATCH_MEMCPY": lambda: os.getenv("VLLM_ASCEND_ENABLE_BATCH_MEMCPY", None),
+    # Enable opt-in C8-MXFP cascade attention with dual FULL ACL graphs.
+    "VLLM_ASCEND_C8_CASCADE_ATTN": lambda: _bool_env("VLLM_ASCEND_C8_CASCADE_ATTN", False),
+    # Minimum shared prefix token count required to trigger C8-MXFP cascade attention.
+    "VLLM_ASCEND_C8_CASCADE_MIN_PREFIX_TOKENS": lambda: max(
+        1, int(os.getenv("VLLM_ASCEND_C8_CASCADE_MIN_PREFIX_TOKENS", "8192") or "8192")
+    ),
 }
 
 # end-env-vars-definition

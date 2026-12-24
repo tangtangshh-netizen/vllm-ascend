@@ -26,22 +26,28 @@ shared by the backend and the model runner.
 """
 
 import math
+from contextlib import contextmanager
+from contextvars import ContextVar
 from dataclasses import replace
 from typing import TYPE_CHECKING
 
+import numpy as np
 import torch
 import torch_npu
 from vllm.config import VllmConfig
+from vllm.logger import logger
 from vllm.v1.attention.backend import (  # type: ignore
     AttentionCGSupport,
     AttentionLayer,
 )
 from vllm.v1.kv_cache_layout import KVCacheLayout
 
+import vllm_ascend.envs as envs
 from vllm_ascend.attention.attention_v1 import (
     AscendAttentionBackend,
     AscendAttentionBackendImpl,
     AscendAttentionMetadataBuilder,
+    AscendAttentionState,
     AscendMetadata,
 )
 from vllm_ascend.attention.utils import (
@@ -55,6 +61,45 @@ from vllm_ascend.utils import uses_ascend_store_memcache, uses_mooncake_connecto
 
 if TYPE_CHECKING:
     from vllm.v1.kv_cache_interface import AttentionSpec
+
+
+C8_CASCADE_MIN_PREFIX_DEFAULT = 8192
+
+
+def c8_cascade_attn_enabled() -> bool:
+    """Whether the opt-in C8-MXFP cascade attention path is enabled."""
+    return bool(envs.VLLM_ASCEND_C8_CASCADE_ATTN)
+
+
+def c8_cascade_min_prefix_tokens() -> int:
+    """Minimum shared prefix tokens required for C8-MXFP cascade attention."""
+    try:
+        return max(1, int(envs.VLLM_ASCEND_C8_CASCADE_MIN_PREFIX_TOKENS))
+    except ValueError:
+        return C8_CASCADE_MIN_PREFIX_DEFAULT
+
+
+_C8_FORCE_CASCADE_CAPTURE: ContextVar[bool] = ContextVar("c8_force_cascade_capture", default=False)
+
+
+@contextmanager
+def c8_cascade_capture_context():
+    """Build C8 graph-capture metadata with the cascade kernel structure.
+
+    Used during the dedicated cascade FULL ACLGraph capture pass (paired
+    alongside the normal FULL graph capture). The captured cascade graph
+    starts with a zero shared-prefix length (masked suffix fallback) and
+    re-reads the builder's persistent device prefix_len on every replay.
+    """
+    token = _C8_FORCE_CASCADE_CAPTURE.set(True)
+    try:
+        yield
+    finally:
+        _C8_FORCE_CASCADE_CAPTURE.reset(token)
+
+
+def c8_cascade_capture_forced() -> bool:
+    return _C8_FORCE_CASCADE_CAPTURE.get()
 
 
 # KV cache MXFP8 scale layouts, PA_NZ flavor (QFA layout_kv="PA_NZ"; golden
@@ -445,6 +490,182 @@ class AscendC8MXFPMetadataBuilder(AscendAttentionMetadataBuilder):
       current step's lengths.
     """
 
+    # Marker read by ModelAclGraphManager to capture dedicated cascade FULL
+    # graphs alongside normal graphs.
+    supports_cascade_full_graph = True
+
+    def __init__(self, kv_cache_spec, layer_names, vllm_config, device):
+        super().__init__(kv_cache_spec, layer_names, vllm_config, device)
+        self._cascade_prefix_len = torch.zeros(1, dtype=torch.int32, device=device)
+        self._cascade_prefix_cu_cache: dict[int, torch.Tensor] = {}
+        self._in_draft_build = False
+        self._cascade_logged = False
+
+    def _cascade_supported(self) -> bool:
+        return c8_cascade_attn_enabled() and bool(
+            getattr(self.vllm_config.cache_config, "enable_prefix_caching", False)
+        )
+
+    def _cascade_block_size(self) -> int:
+        block_size = getattr(self.kv_cache_spec, "block_size", None)
+        if block_size is None:
+            block_size = getattr(self.vllm_config.cache_config, "block_size", 0)
+        return int(block_size or 0)
+
+    def _cascade_prefix_cu_seqlens(self, num_tokens: int) -> torch.Tensor:
+        num_tokens = int(num_tokens)
+        cu = self._cascade_prefix_cu_cache.get(num_tokens)
+        if cu is None:
+            cu = torch.tensor([0, num_tokens], dtype=torch.int32, device=self.device)
+            self._cascade_prefix_cu_cache[num_tokens] = cu
+        return cu
+
+    def _cascade_common_metadata_eligible(
+        self,
+        common_prefix_len: int,
+        common_attn_metadata,
+        *,
+        capture: bool = False,
+    ) -> bool:
+        """Shared eligibility check for runtime build() and capture builds."""
+        if not self._cascade_supported():
+            return False
+        prefix_len = int(common_prefix_len)
+        if prefix_len < c8_cascade_min_prefix_tokens():
+            return False
+        if not capture:
+            # Suffix block-table shift divides prefix_len by block_size; require exact alignment.
+            block_size = self._cascade_block_size()
+            if block_size <= 0 or (prefix_len % block_size) != 0:
+                return False
+        causal = getattr(common_attn_metadata, "causal", True)
+        if not isinstance(causal, (bool, np.bool_)) or not bool(causal):
+            return False
+        attn_state = getattr(common_attn_metadata, "attn_state", None)
+        if capture:
+            if attn_state not in (
+                None,
+                AscendAttentionState.DecodeOnly,
+                AscendAttentionState.ChunkedPrefill,
+            ):
+                return False
+        num_reqs = getattr(common_attn_metadata, "num_reqs", 0) or 0
+        if int(num_reqs) < 2:
+            return False
+        max_query_len = int(getattr(common_attn_metadata, "max_query_len", None) or 0)
+        return 1 <= max_query_len <= self.decode_threshold
+
+    def _cascade_capture_eligible(self, common_attn_metadata) -> bool:
+        return self._cascade_common_metadata_eligible(
+            c8_cascade_min_prefix_tokens(),
+            common_attn_metadata,
+            capture=True,
+        )
+
+    def _mark_cascade_metadata(
+        self,
+        attn_metadata: AscendMetadata,
+        *,
+        use_cascade: bool,
+        common_attn_metadata,
+    ) -> None:
+        attn_metadata.use_cascade = use_cascade
+        attn_metadata.c8_cascade_prefix_len = self._cascade_prefix_len
+        if use_cascade:
+            num_tokens = int(getattr(common_attn_metadata, "num_actual_tokens", 0) or 0)
+            attn_metadata.c8_cascade_prefix_cu_seqlens = self._cascade_prefix_cu_seqlens(num_tokens)
+            if not self._cascade_logged:
+                self._cascade_logged = True
+                logger.info(
+                    "[C8-CASCADE] cascade attention active (num_tokens=%d, decode_threshold=%d)",
+                    num_tokens,
+                    self.decode_threshold,
+                )
+        else:
+            attn_metadata.c8_cascade_prefix_cu_seqlens = None
+
+    def use_cascade_attention(
+        self,
+        common_prefix_len: int,
+        query_lens: np.ndarray,
+        num_query_heads: int,
+        num_kv_heads: int,
+        use_alibi: bool,
+        use_sliding_window: bool,
+        use_local_attention: bool,
+        num_sms: int | None,
+        dcp_world_size: int,
+    ) -> bool:
+        if not self._cascade_supported():
+            return False
+        prefix_len = int(common_prefix_len)
+        if prefix_len < c8_cascade_min_prefix_tokens():
+            return False
+        block_size = self._cascade_block_size()
+        if block_size <= 0 or (prefix_len % block_size) != 0:
+            return False
+        if use_alibi or use_sliding_window or use_local_attention or dcp_world_size > 1:
+            return False
+        q = np.asarray(query_lens, dtype=np.int64)
+        if q.size < 2 or int(q.min()) < 1:
+            return False
+        if int(q.max()) > self.decode_threshold:
+            return False
+        return True
+
+    def build(self, common_prefix_len: int, common_attn_metadata, fast_build: bool = False) -> AscendMetadata:
+        attn_metadata = super().build(common_prefix_len, common_attn_metadata, fast_build)
+        use_cascade = self._cascade_common_metadata_eligible(
+            common_prefix_len,
+            common_attn_metadata,
+        )
+        if not self._in_draft_build:
+            self._cascade_prefix_len.fill_(int(common_prefix_len) if use_cascade else 0)
+        self._mark_cascade_metadata(
+            attn_metadata,
+            use_cascade=use_cascade,
+            common_attn_metadata=common_attn_metadata,
+        )
+        return attn_metadata
+
+    def build_for_cudagraph_capture(self, common_attn_metadata, **kwargs) -> AscendMetadata:
+        attn_metadata = self.build(common_prefix_len=0, common_attn_metadata=common_attn_metadata)
+        if c8_cascade_capture_forced() and self._cascade_capture_eligible(common_attn_metadata):
+            self._cascade_prefix_len.fill_(0)
+            self._mark_cascade_metadata(
+                attn_metadata,
+                use_cascade=True,
+                common_attn_metadata=common_attn_metadata,
+            )
+        return attn_metadata
+
+    def build_for_graph_capture(
+        self,
+        common_attn_metadata,
+        attn_state: AscendAttentionState = AscendAttentionState.DecodeOnly,
+    ) -> AscendMetadata:
+        attn_metadata = self.build(common_prefix_len=0, common_attn_metadata=common_attn_metadata)
+        attn_metadata.attn_state = attn_state
+        if (
+            c8_cascade_capture_forced()
+            and attn_state in (AscendAttentionState.DecodeOnly, AscendAttentionState.ChunkedPrefill)
+            and self._cascade_capture_eligible(common_attn_metadata)
+        ):
+            self._cascade_prefix_len.fill_(0)
+            self._mark_cascade_metadata(
+                attn_metadata,
+                use_cascade=True,
+                common_attn_metadata=common_attn_metadata,
+            )
+        return attn_metadata
+
+    def build_for_drafting(self, common_attn_metadata, draft_index: int) -> AscendMetadata:
+        self._in_draft_build = True
+        try:
+            return super().build_for_drafting(common_attn_metadata, draft_index)
+        finally:
+            self._in_draft_build = False
+
     @classmethod
     def get_cudagraph_support(
         cls,
@@ -580,6 +801,7 @@ class AscendC8MXFPAttentionBackendImpl(AscendAttentionBackendImpl):
         max_seqlen_q: int,
         mask_mode: int,
         layout_q_descale: str,
+        plan_kind: str = "full",
     ):
         """Return the QFA metadata plan (AICPU op output), derived once a step.
 
@@ -598,6 +820,7 @@ class AscendC8MXFPAttentionBackendImpl(AscendAttentionBackendImpl):
             max_seqlen_q,
             mask_mode,
             layout_q_descale,
+            plan_kind,
         )
         metadata = cache.get(plan_key)
         if metadata is None:
@@ -637,6 +860,19 @@ class AscendC8MXFPAttentionBackendImpl(AscendAttentionBackendImpl):
             return attn_metadata.attn_mask
         return attn_metadata.attn_mask.to(torch.int8)
 
+    def _qfa_n2tgd_scale(self, query_scale: torch.Tensor) -> torch.Tensor | None:
+        """Permute the q scale to the N2TGD decode-kernel layout if possible."""
+        if self.num_kv_heads == 0 or query_scale.shape[1] % self.num_kv_heads != 0:
+            return None
+        group_size = query_scale.shape[1] // self.num_kv_heads
+        scale_bytes = query_scale.view(torch.uint8)
+        num_tokens = scale_bytes.shape[0]
+        return (
+            scale_bytes.view(num_tokens, self.num_kv_heads, group_size, *scale_bytes.shape[2:])
+            .permute(1, 0, 2, 3, 4)
+            .contiguous()
+        )
+
     def _qfa_query_scale_for_layout(self, query_scale: torch.Tensor, max_seqlen_q: int) -> tuple[torch.Tensor, str]:
         """Return the q scale in the layout that selects the right QFA kernel.
 
@@ -659,14 +895,67 @@ class AscendC8MXFPAttentionBackendImpl(AscendAttentionBackendImpl):
             return query_scale, QFA_LAYOUT_TND
         # Permute through a uint8 byte view: float8 transpose/contiguous fall
         # back to AICPU. _run_qfa bitcasts back to E8M0 at the call boundary.
-        scale_bytes = query_scale.view(torch.uint8)
-        num_tokens = scale_bytes.shape[0]
-        n2tgd = (
-            scale_bytes.view(num_tokens, self.num_kv_heads, group_size, *scale_bytes.shape[2:])
-            .permute(1, 0, 2, 3, 4)
-            .contiguous()
-        )
+        n2tgd = self._qfa_n2tgd_scale(query_scale)
+        assert n2tgd is not None
         return n2tgd, QFA_LAYOUT_N2TGD
+
+    def _call_qfa(
+        self,
+        quant_query: torch.Tensor,
+        query_scale: torch.Tensor,
+        kv_cache: tuple[torch.Tensor, ...],
+        attn_metadata: AscendMetadata,
+        *,
+        cu_seqlens_q: torch.Tensor,
+        seqused_kv: torch.Tensor,
+        qfa_metadata,
+        max_seqlen_q: int,
+        mask_mode: int,
+        layout_q_descale: str,
+        num_tokens: int,
+        block_table: torch.Tensor | None = None,
+        return_softmax_lse: bool = False,
+    ) -> tuple[torch.Tensor, torch.Tensor | None]:
+        key, key_scale, value, value_scale = kv_cache
+        key_scale = key_scale.view(torch.float8_e8m0fnu)
+        value_scale = value_scale.view(torch.float8_e8m0fnu)
+        query_scale = query_scale.view(torch.float8_e8m0fnu)
+        from cann_ops_transformer.ops import quant_flash_attn
+
+        result = quant_flash_attn(
+            quant_query,
+            key,
+            value,
+            query_scale,
+            key_scale,
+            value_scale,
+            QFA_QUANT_MODE_MXFP8,
+            block_table=(attn_metadata.block_tables if block_table is None else block_table),
+            p_scale=None,
+            cu_seqlens_q=cu_seqlens_q,
+            cu_seqlens_kv=None,
+            seqused_q=None,
+            seqused_kv=seqused_kv,
+            sinks=None,
+            attn_mask=(None if mask_mode == QFA_MASK_MODE_NO_MASK else self._qfa_int8_mask(attn_metadata)),
+            metadata=qfa_metadata,
+            softmax_scale=self.scale,
+            mask_mode=mask_mode,
+            win_left=-1,
+            win_right=-1,
+            max_seqlen_q=max_seqlen_q,
+            max_seqlen_kv=-1,
+            layout_q=QFA_LAYOUT_TND,
+            layout_q_descale=layout_q_descale,
+            layout_kv=QFA_LAYOUT_PA_NZ,
+            layout_out=QFA_LAYOUT_TND,
+            return_softmax_lse=return_softmax_lse,
+        )
+        if return_softmax_lse:
+            attn_output, softmax_lse = result
+            return attn_output.view(num_tokens, self.num_heads, self.head_size), softmax_lse
+        attn_output = result[0] if isinstance(result, tuple) else result
+        return attn_output.view(num_tokens, self.num_heads, self.head_size), None
 
     def _run_qfa(
         self,
@@ -684,58 +973,159 @@ class AscendC8MXFPAttentionBackendImpl(AscendAttentionBackendImpl):
         num_tokens: int,
         output: torch.Tensor,
     ) -> torch.Tensor:
-        key, key_scale, value, value_scale = kv_cache
-        # The K/V caches are already the packet-packed PA_NZ 5-D strided
-        # views (dim0 = kernel block, dim0 stride = packet size; built once
-        # at allocation). The scale caches are uint8 strided views
-        # (index_put_ on float8 falls back to AICPU); QFA's checker wants
-        # E8M0, so bitcast at the call boundary (1:1 byte reinterpretation
-        # with the torch dtype -- torch_npu.float8_e8m0fnu is an integer ID
-        # here, not a dtype; same-itemsize views keep strides).
-        key_scale = key_scale.view(torch.float8_e8m0fnu)
-        value_scale = value_scale.view(torch.float8_e8m0fnu)
-        query_scale = query_scale.view(torch.float8_e8m0fnu)
-        from cann_ops_transformer.ops import quant_flash_attn
-
-        # cann_ops_transformer delivery signature (verified on-device): the
-        # allocating wrapper is capture-safe under npugraph_ex (ops-transformer
-        # golden tests capture exactly this call, GRAPH_PATH=7).
-        result = quant_flash_attn(
+        attn_output, _ = self._call_qfa(
             quant_query,
-            key,
-            value,
             query_scale,
-            key_scale,
-            value_scale,
-            QFA_QUANT_MODE_MXFP8,
-            block_table=attn_metadata.block_tables,
-            p_scale=None,
+            kv_cache,
+            attn_metadata,
             cu_seqlens_q=cu_seqlens_q,
-            cu_seqlens_kv=None,
-            seqused_q=None,
             seqused_kv=seqused_kv,
-            sinks=None,
-            # The doc forbids attn_mask under NO_MASK and requires it under
-            # CAUSAL, so the two travel together.
-            attn_mask=(None if mask_mode == QFA_MASK_MODE_NO_MASK else self._qfa_int8_mask(attn_metadata)),
-            metadata=qfa_metadata,
-            softmax_scale=self.scale,
-            mask_mode=mask_mode,
-            win_left=-1,
-            win_right=-1,
+            qfa_metadata=qfa_metadata,
             max_seqlen_q=max_seqlen_q,
-            max_seqlen_kv=-1,
-            layout_q=QFA_LAYOUT_TND,
+            mask_mode=mask_mode,
             layout_q_descale=layout_q_descale,
-            layout_kv=QFA_LAYOUT_PA_NZ,
-            layout_out=QFA_LAYOUT_TND,
-            return_softmax_lse=False,
+            num_tokens=num_tokens,
         )
-        # return_softmax_lse=False yields an empty LSE tensor in the
-        # cann_ops flavor; tolerate both tuple and single-tensor returns.
-        attn_output = result[0] if isinstance(result, tuple) else result
-        attn_output = attn_output.view(num_tokens, self.num_heads, self.head_size)
         output[:num_tokens] = attn_output
+        return output
+
+    def _forward_mxfp8_cascade_attention(
+        self,
+        quant_query: torch.Tensor,
+        query_scale: torch.Tensor,
+        kv_cache: tuple[torch.Tensor, ...],
+        attn_metadata: AscendMetadata,
+        output: torch.Tensor,
+    ) -> torch.Tensor:
+        """Split attention into shared-prefix and per-request suffix QFA passes."""
+        if not attn_metadata.causal:
+            raise NotImplementedError("C8_MXFP attention does not support non-causal attention yet.")
+        if self.sliding_window is not None:
+            raise NotImplementedError("C8_MXFP attention does not support sliding window attention yet.")
+        num_tokens = quant_query.shape[0]
+        if num_tokens <= 0:
+            return output
+        qsl_gpu = attn_metadata.query_start_loc_gpu
+        seq_lens_gpu = attn_metadata.seq_lens_gpu
+        if qsl_gpu is None or seq_lens_gpu is None:
+            raise RuntimeError(
+                "C8_MXFP cascade attention requires query_start_loc_gpu / seq_lens_gpu on AscendMetadata."
+            )
+        prefix_cu = getattr(attn_metadata, "c8_cascade_prefix_cu_seqlens", None)
+        prefix_len_tensor = getattr(attn_metadata, "c8_cascade_prefix_len", None)
+        if prefix_cu is None or prefix_len_tensor is None:
+            raise RuntimeError("C8_MXFP cascade metadata is missing builder-managed state.")
+        cu_seqlens_q_full, seqused_kv_full = self._qfa_step_lengths(attn_metadata, num_tokens)
+        max_seqlen_q = attn_metadata.max_query_len or num_tokens
+        suffix_mask_mode = QFA_MASK_MODE_NO_MASK if max_seqlen_q == 1 else QFA_MASK_MODE_CAUSAL
+
+        suffix_qscale, suffix_layout = self._qfa_query_scale_for_layout(query_scale, max_seqlen_q)
+        if suffix_layout == QFA_LAYOUT_N2TGD:
+            prefix_qscale, prefix_layout = suffix_qscale, QFA_LAYOUT_N2TGD
+        else:
+            n2tgd = self._qfa_n2tgd_scale(query_scale)
+            if n2tgd is not None:
+                prefix_qscale, prefix_layout = n2tgd, QFA_LAYOUT_N2TGD
+            else:
+                prefix_qscale, prefix_layout = query_scale, QFA_LAYOUT_TND
+
+        cache = self._qfa_step_cache(attn_metadata)
+        cascade_inputs = cache.get("cascade_inputs")
+        if cascade_inputs is None:
+            prefix_scalar = prefix_len_tensor[0]
+            prefix_kv = prefix_len_tensor.clamp(min=1)
+            suffix_kv = (seqused_kv_full - prefix_scalar).clamp(min=1)
+            block_tables = attn_metadata.block_tables
+            block_size = kv_cache[0].shape[3]
+            prefix_block_table = block_tables[:1]
+            shift = (prefix_scalar // block_size).to(torch.int64)
+            width = block_tables.shape[1]
+            base_idx = torch.arange(width, dtype=torch.int64, device=block_tables.device)
+            src_idx = (base_idx.unsqueeze(0) + shift).clamp(max=width - 1)
+            src_idx = src_idx.expand(block_tables.shape[0], width)
+            suffix_block_table = torch.gather(block_tables, 1, src_idx)
+            cascade_inputs = (
+                prefix_scalar,
+                prefix_kv,
+                suffix_kv,
+                prefix_block_table,
+                suffix_block_table,
+            )
+            cache["cascade_inputs"] = cascade_inputs
+        (
+            prefix_scalar,
+            prefix_kv,
+            suffix_kv,
+            prefix_block_table,
+            suffix_block_table,
+        ) = cascade_inputs
+
+        prefix_metadata = self._get_qfa_metadata(
+            attn_metadata,
+            cu_seqlens_q=prefix_cu,
+            seqused_kv=prefix_kv,
+            max_seqlen_q=num_tokens,
+            mask_mode=QFA_MASK_MODE_NO_MASK,
+            layout_q_descale=prefix_layout,
+            plan_kind="cascade_prefix",
+        )
+        suffix_metadata = self._get_qfa_metadata(
+            attn_metadata,
+            cu_seqlens_q=cu_seqlens_q_full,
+            seqused_kv=suffix_kv,
+            max_seqlen_q=max_seqlen_q,
+            mask_mode=suffix_mask_mode,
+            layout_q_descale=suffix_layout,
+            plan_kind="cascade_suffix",
+        )
+        prefix_out, prefix_lse = self._call_qfa(
+            quant_query,
+            prefix_qscale,
+            kv_cache,
+            attn_metadata,
+            cu_seqlens_q=prefix_cu,
+            seqused_kv=prefix_kv,
+            qfa_metadata=prefix_metadata,
+            max_seqlen_q=num_tokens,
+            mask_mode=QFA_MASK_MODE_NO_MASK,
+            layout_q_descale=prefix_layout,
+            num_tokens=num_tokens,
+            block_table=prefix_block_table,
+            return_softmax_lse=True,
+        )
+        suffix_out, suffix_lse = self._call_qfa(
+            quant_query,
+            suffix_qscale,
+            kv_cache,
+            attn_metadata,
+            cu_seqlens_q=cu_seqlens_q_full,
+            seqused_kv=suffix_kv,
+            qfa_metadata=suffix_metadata,
+            max_seqlen_q=max_seqlen_q,
+            mask_mode=suffix_mask_mode,
+            layout_q_descale=suffix_layout,
+            num_tokens=num_tokens,
+            block_table=suffix_block_table,
+            return_softmax_lse=True,
+        )
+        assert prefix_lse is not None and suffix_lse is not None
+
+        # Mask both prefix_lse (-inf) and prefix_out (0.0) when prefix_len == 0
+        # so a dummy 1-token prefix result cannot leak NaN via 0.0 * NaN.
+        prefix_active = prefix_scalar > 0
+        prefix_lse = torch.where(
+            prefix_active,
+            prefix_lse,
+            torch.full_like(prefix_lse, float("-inf")),
+        )
+        prefix_out = torch.where(
+            prefix_active,
+            prefix_out,
+            torch.zeros_like(prefix_out),
+        )
+        from vllm.v1.attention.ops.merge_attn_states import merge_attn_states
+
+        merge_attn_states(output[:num_tokens], prefix_out, prefix_lse, suffix_out, suffix_lse)
         return output
 
     def _forward_mxfp8_attention(
@@ -761,6 +1151,11 @@ class AscendC8MXFPAttentionBackendImpl(AscendAttentionBackendImpl):
             raise NotImplementedError("C8_MXFP attention does not support non-causal attention yet.")
         if self.sliding_window is not None:
             raise NotImplementedError("C8_MXFP attention does not support sliding window attention yet.")
+
+        if getattr(attn_metadata, "use_cascade", False):
+            return self._forward_mxfp8_cascade_attention(
+                quant_query, query_scale, kv_cache, attn_metadata, output
+            )
 
         # T as QFA sees it: the query rows actually fed to the operator
         # (forward slices query[:num_actual_tokens] before quantizing), so
